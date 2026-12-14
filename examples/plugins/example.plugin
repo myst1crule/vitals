@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Example external plugin. Copy it to /etc/vitals/plugins.d/ and make it
+# executable; Vitals starts it with the update interval (seconds) as $1 and
+# reads the Netdata-compatible text protocol from its stdout.
+#
+#   CHART type.id name title units family context charttype priority update_every
+#   DIMENSION id name algorithm multiplier divisor [hidden]
+#   BEGIN type.id [microseconds since last update]
+#   SET id = value
+#   END
+#   DISABLE            (stop: this plugin cannot run here)
+every=${1:-1}
+
+# Plugins that cannot work on this machine should say so and exit.
+[ -r /proc/loadavg ] || { echo DISABLE; exit 0; }
+
+cat <<HDR
+CHART example.random '' 'Random numbers' 'value' example example.random line 90000 $every
+DIMENSION low '' absolute 1 1
+DIMENSION high '' absolute 1 1
+CHART example.files_opened '' 'Files in /tmp' 'files' example example.tmp_files area 90001 $every
+DIMENSION files '' absolute 1 1
+HDR
+
+while true; do
+  echo "BEGIN example.random"
+  echo "SET low = $((RANDOM % 50))"
+  echo "SET high = $((50 + RANDOM % 50))"
+  echo "END"
+  echo "BEGIN example.files_opened"
+  echo "SET files = $(find /tmp -maxdepth 1 2>/dev/null | wc -l)"
+  echo "END"
+  sleep "$every"
+done

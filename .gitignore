@@ -1,0 +1,4 @@
+/vitals
+/data/
+*.vdb
+.DS_Store

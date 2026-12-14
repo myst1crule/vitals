@@ -1,0 +1,30 @@
+# Alert definitions: put files like this in /etc/vitals/health.d/.
+# Same format as health.alerts in vitals.yaml. Reload by restarting the agent,
+# or create and edit alerts live from Alerts → Configuration.
+# Quote expressions: YAML reads ": " inside the ternary ?: as a mapping.
+
+- name: web_5xx_ratio
+  on: nginx.requests                # context the alert attaches to
+  hosts: "web-* !web-canary"        # optional hostname pattern
+  lookup: 'average -5m unaligned of requests'
+  every: 30s
+  warn: '$this > 200'
+  crit: '$this > 1000'
+  delay: down 10m multiplier 1.5 max 1h
+  repeat: critical 30m
+  units: requests/s
+  class: Workload
+  type: Web Server
+  component: nginx
+  summary: High request rate on ${label:job}
+  info: Requests per second averaged over the last 5 minutes.
+
+- name: tmp_filling_up
+  on: disk.space
+  charts: "disk_space._tmp"
+  lookup: 'max -1m unaligned percentage of used'
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? 70 : 80)'
+  crit: '$this > (($status == $CRITICAL) ? 85 : 95)'
+  units: "%"
+  summary: /tmp is filling up

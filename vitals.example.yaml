@@ -1,0 +1,191 @@
+# Vitals configuration. Copy to /etc/vitals/vitals.yaml and edit.
+# Every setting is optional; the values shown are the defaults unless noted.
+
+# Name shown in the dashboard (default: the system hostname).
+# hostname: web-01
+
+data_dir: /var/lib/vitals
+
+# Host labels: shown on the node and usable in alert summaries as ${label:name}.
+labels: {}
+#  env: production
+#  role: web
+
+web:
+  listen: ":19990"
+  # Absolute URL of this dashboard, used for links in notifications.
+  public_url: ""
+  # Serve HTTPS directly (or put a reverse proxy in front).
+  tls_cert: ""
+  tls_key: ""
+
+auth:
+  # With auth enabled, changes (alerts, silences, channels, dashboards, users)
+  # need a signed-in user. The first admin password is written to
+  # <data_dir>/initial-admin-password on first start.
+  enabled: true
+  # Let anyone who can reach the dashboard view metrics and alerts read-only.
+  anonymous_read: true
+  # Set the initial admin password instead of generating one.
+  # admin_password: change-me
+
+storage:
+  # Disk budget per tier; the oldest data is dropped when a tier is full.
+  tier0_disk_mb: 512          # per-second samples
+  tier1_disk_mb: 256          # per-minute min/max/avg
+  tier2_disk_mb: 128          # per-hour min/max/avg
+  tier1_every_seconds: 60
+  tier2_every_seconds: 3600
+
+ml:
+  # Unsupervised anomaly detection on every metric (k-means per dimension).
+  enabled: true
+  train_window: 6h            # history each model learns from
+  min_train_window: 5m        # minimum history before the first model
+  retrain_every: 1h
+  threshold: 0.99             # anomaly score that flags a sample
+  max_samples: 4000           # training sample cap per model
+  train_per_second: 40        # models trained per second (CPU budget)
+
+collectors:
+  proc: true                  # /proc and /sys: CPU, memory, disks, network, PSI...
+  apps: true                  # per application group, per user
+  cgroups: true               # containers (docker/podman/k8s/lxc) and systemd services
+  sensors: true               # temperatures, fans, voltages, batteries
+  autodetect: true            # probe localhost for nginx, apache, redis, memcached, exporters
+  # Monitor a host from inside a container: mount the host's /proc and /sys.
+  # proc_root: /host/proc
+  # sys_root: /host/sys
+
+  # External plugins: any executable named *.plugin speaking the text protocol
+  # (CHART/DIMENSION/BEGIN/SET/END). Netdata-compatible plugins work as-is.
+  plugin_dirs: [/etc/vitals/plugins.d, /usr/libexec/vitals/plugins.d]
+
+  # Extra application groups for the apps charts (checked before the built-ins).
+  apps_groups: []
+  #  - name: myapp
+  #    patterns: [myapp-server, myapp-worker*]
+
+  # Scrape anything exposing Prometheus metrics.
+  prometheus: []
+  #  - name: node_exporter
+  #    url: http://127.0.0.1:9100/metrics
+  #    update_every: 10
+  #    max_series: 2000
+  #    selector: [node_cpu, node_memory]   # metric name prefixes to keep
+
+  nginx: []
+  #  - name: local
+  #    url: http://127.0.0.1/nginx_status
+  apache: []
+  #  - name: local
+  #    url: http://127.0.0.1/server-status?auto
+  redis: []
+  #  - name: local
+  #    address: 127.0.0.1:6379
+  #    password: ""
+  memcached: []
+  #  - name: local
+  #    address: 127.0.0.1:11211
+
+  httpcheck: []
+  #  - name: website
+  #    url: https://example.com/health
+  #    update_every: 10
+  #    timeout: 5s
+  #    status_accepted: [200]
+  #    response_match: "ok"
+  portcheck: []
+  #  - name: db
+  #    address: 10.0.0.5
+  #    ports: [5432, 6432]
+  x509check: []
+  #  - name: website-cert
+  #    address: example.com:443
+  dnsquery: []
+  #  - name: resolver
+  #    server: 1.1.1.1:53
+  #    domains: [example.com, example.org]
+
+health:
+  enabled: true
+  stock_alerts: true          # CPU, RAM, disk, network, containers, checks...
+  # Directories of alert files: each *.yaml holds a list of definitions.
+  config_dirs: [/etc/vitals/health.d]
+  # Inline definitions (same format). Alerts created in the UI are stored in
+  # the data directory and override these by name.
+  alerts: []
+  #  - name: api_latency
+  #    on: httpcheck.response_time
+  #    lookup: 'average -5m unaligned of time'
+  #    every: 30s
+  #    warn: '$this > 500'
+  #    crit: '$this > 2000'
+  #    delay: down 5m
+  #    units: ms
+  #    summary: API latency ${label:job}
+
+notifications:
+  # Channels defined here are read-only in the UI; channels can also be added
+  # from Settings → Notifications. All types are available:
+  # webhook, slack, discord, teams, telegram, pagerduty, opsgenie, splunk-oncall,
+  # alertmanager, ntfy, gotify, pushover, mattermost, rocketchat, googlechat,
+  # matrix, twilio, email, exec (config file only).
+  channels: []
+  #  - name: ops-slack
+  #    type: slack
+  #    enabled: true
+  #    severities: [critical, warning, clear]
+  #    alerts: "*"                 # pattern on alert names, ! negates
+  #    hosts: "*"                  # pattern on hostnames
+  #    settings:
+  #      url: https://hooks.slack.com/services/...
+  #  - name: oncall
+  #    type: pagerduty
+  #    enabled: true
+  #    severities: [critical]
+  #    settings:
+  #      routing_key: "..."
+  #  - name: mail
+  #    type: email
+  #    enabled: true
+  #    settings:
+  #      host: smtp.example.com
+  #      port: "587"
+  #      username: alerts@example.com
+  #      password: "..."
+  #      from: alerts@example.com
+  #      to: ops@example.com
+  #  - name: script
+  #    type: exec
+  #    enabled: true
+  #    settings:
+  #      command: /usr/local/bin/on-alert.sh   # event JSON on stdin, ALERT_* env vars
+
+stream:
+  # Child: send everything to a parent (metrics, ML anomaly bits, metadata).
+  destination: ""             # e.g. http://parent:19990
+  api_key: ""
+  replay: 1h                  # how far back to fill gaps after a disconnect
+  forward_children: false     # a parent that is itself a child: also forward its children
+  # Parent: keys children may use. No node limit.
+  accept_api_keys: []
+
+# Send metrics to time-series databases.
+exporting: []
+#  - name: graphite
+#    type: graphite               # graphite | opentsdb | opentsdb-http | influxdb | json | prometheus-remote-write
+#    destination: 10.0.0.10:2003
+#    every: 10s
+#    prefix: vitals
+#    hosts: "*"
+#    charts: "system.* disk.*"
+#  - name: influx
+#    type: influxdb
+#    destination: http://influx:8086
+#    org: ops
+#    bucket: metrics
+#    token: "..."
+#  - name: mimir
+#    type: prometheus-remote-write
+#    destination: http://mimir:9009/api/v1/push

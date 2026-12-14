@@ -1,0 +1,9 @@
+# Container defaults: the host's /proc and /sys are mounted under /host.
+# Override anything by mounting your own file over /etc/vitals/vitals.yaml.
+data_dir: /var/lib/vitals
+collectors:
+  proc_root: /host/proc
+  sys_root: /host/sys
+  plugin_dirs: [/etc/vitals/plugins.d]
+health:
+  config_dirs: [/etc/vitals/health.d]

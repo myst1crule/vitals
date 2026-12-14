@@ -1,0 +1,331 @@
+package collectors
+
+import (
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"vitals/internal/model"
+)
+
+const clkTck = 100.0
+
+// DefaultAppGroups maps a group name to process-name glob patterns.
+var DefaultAppGroups = []AppGroup{
+	{"kernel", nil}, // kernel threads (detected by parent pid 2)
+	{"system", []string{"systemd*", "*udevd*", "udisksd", "dbus-daemon", "dbus-broker*", "polkitd", "rsyslogd", "cron", "crond", "atd", "irqbalance", "agetty", "login", "snapd", "accounts-daemon", "upowerd", "thermald", "acpid", "chronyd", "ntpd", "auditd", "multipathd", "packagekitd", "ModemManager", "NetworkManager", "wpa_supplicant", "dhclient", "avahi-daemon"}},
+	{"ssh", []string{"sshd*", "ssh-agent", "ssh"}},
+	{"web", []string{"nginx*", "apache*", "httpd*", "caddy", "lighttpd*", "traefik", "haproxy", "envoy", "varnish*", "squid"}},
+	{"sql", []string{"mysqld*", "mariadbd*", "postgres*", "postmaster", "clickhouse*", "sqlservr"}},
+	{"nosql", []string{"redis*", "valkey*", "mongod*", "memcached", "cassandra", "etcd", "couchdb", "influxd", "rabbitmq*", "beam.smp", "kafka*", "zookeeper"}},
+	{"containers", []string{"dockerd", "docker-proxy", "containerd*", "runc", "podman", "conmon", "crio", "kubelet", "kube-*", "k3s*", "lxc*", "lxd"}},
+	{"vms", []string{"qemu*", "libvirtd", "virtqemud", "VBox*", "vmware*"}},
+	{"java", []string{"java"}},
+	{"python", []string{"python*", "gunicorn*", "uwsgi*", "celery*"}},
+	{"nodejs", []string{"node", "npm", "nodejs", "bun", "deno"}},
+	{"php", []string{"php*"}},
+	{"ruby", []string{"ruby*", "puma*", "unicorn*", "sidekiq*"}},
+	{"mail", []string{"master", "postfix*", "qmgr", "pickup", "dovecot*", "exim*", "opendkim", "spamd"}},
+	{"dns", []string{"named", "unbound", "dnsmasq", "coredns", "pdns*", "systemd-resolve"}},
+	{"monitoring", []string{"vitals", "prometheus", "grafana*", "telegraf", "node_exporter", "*_exporter", "zabbix*", "collectd", "alloy", "otelcol*", "fluent*", "filebeat", "vector"}},
+	{"shells", []string{"bash", "sh", "zsh", "fish", "dash", "tmux*", "screen", "su", "sudo"}},
+	{"browsers", []string{"chrome*", "chromium*", "firefox*", "Web Content", "Isolated Web*"}},
+	{"build", []string{"make", "gcc", "cc1*", "go", "cargo", "rustc", "ld", "clang*", "javac", "gradle*", "mvn"}},
+}
+
+// AppGroup is a named set of process patterns.
+type AppGroup struct {
+	Name     string   `yaml:"name" json:"name"`
+	Patterns []string `yaml:"patterns" json:"patterns"`
+}
+
+// ProcInfo is a per-process snapshot (used by the processes function).
+type ProcInfo struct {
+	PID      int     `json:"pid"`
+	PPID     int     `json:"ppid"`
+	Name     string  `json:"name"`
+	Cmd      string  `json:"cmd,omitempty"`
+	User     string  `json:"user"`
+	Group    string  `json:"group"`
+	State    string  `json:"state"`
+	CPU      float64 `json:"cpu"`
+	RSS      float64 `json:"rss_mib"`
+	Swap     float64 `json:"swap_mib"`
+	Threads  int     `json:"threads"`
+	ReadKBs  float64 `json:"read_kib_s"`
+	WriteKBs float64 `json:"write_kib_s"`
+	Started  int64   `json:"started"`
+	Uptime   float64 `json:"uptime_s"`
+}
+
+type procPrev struct {
+	start  uint64
+	ticks  float64
+	rbytes float64
+	wbytes float64
+}
+
+// Apps groups processes into applications and users.
+type Apps struct {
+	groups   []AppGroup
+	prev     map[int]procPrev
+	prevT    time.Time
+	users    map[int]string
+	usersAt  time.Time
+	charts   map[string]*model.ChartDef
+	seen     map[string]map[string]bool
+	pageSize float64
+	bootTime float64
+
+	mu   sync.RWMutex
+	snap []ProcInfo
+}
+
+var appsInstance *Apps
+
+// ProcessSnapshot returns the latest process table (nil if apps disabled).
+func ProcessSnapshot() []ProcInfo {
+	if appsInstance == nil {
+		return nil
+	}
+	appsInstance.mu.RLock()
+	defer appsInstance.mu.RUnlock()
+	return append([]ProcInfo(nil), appsInstance.snap...)
+}
+
+func NewApps(groups []AppGroup) *Apps {
+	if len(groups) == 0 {
+		groups = DefaultAppGroups
+	}
+	a := &Apps{groups: groups, prev: map[int]procPrev{}, charts: map[string]*model.ChartDef{}, seen: map[string]map[string]bool{}, pageSize: float64(os.Getpagesize())}
+	appsInstance = a
+	return a
+}
+
+func (a *Apps) Name() string { return "apps" }
+
+func (a *Apps) Init() error {
+	for _, l := range mustLines(procPath("stat")) {
+		if strings.HasPrefix(l, "btime ") {
+			a.bootTime = pf(strings.TrimPrefix(l, "btime "))
+		}
+	}
+	_, err := os.Stat(procPath("1", "stat"))
+	return err
+}
+
+func mustLines(p string) []string { l, _ := readLines(p); return l }
+
+func (a *Apps) loadUsers() {
+	if time.Since(a.usersAt) < time.Minute && a.users != nil {
+		return
+	}
+	a.usersAt = time.Now()
+	a.users = map[int]string{}
+	for _, l := range mustLines("/etc/passwd") {
+		f := strings.Split(l, ":")
+		if len(f) > 2 {
+			if uid, err := strconv.Atoi(f[2]); err == nil {
+				a.users[uid] = f[0]
+			}
+		}
+	}
+}
+
+func (a *Apps) groupOf(name string, ppid, pid int) string {
+	if ppid == 2 || pid == 2 {
+		return "kernel"
+	}
+	for _, g := range a.groups {
+		for _, p := range g.Patterns {
+			if ok, _ := path.Match(p, name); ok {
+				return g.Name
+			}
+		}
+	}
+	return "other"
+}
+
+type agg struct {
+	cpu, mem, swap, threads, procs, rd, wr float64
+}
+
+func (a *Apps) Collect(b *Batch) error {
+	a.loadUsers()
+	now := time.Now()
+	dt := now.Sub(a.prevT).Seconds()
+	first := a.prevT.IsZero()
+	a.prevT = now
+	entries, err := os.ReadDir(ProcRoot)
+	if err != nil {
+		return err
+	}
+	byGroup := map[string]*agg{}
+	byUser := map[string]*agg{}
+	next := make(map[int]procPrev, len(a.prev))
+	snap := make([]ProcInfo, 0, len(entries))
+	uptime := pf(strings.Fields(readString(procPath("uptime")) + " 0")[0])
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(procPath(e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		s := string(raw)
+		lp, rp := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+		if lp < 0 || rp < lp {
+			continue
+		}
+		name := s[lp+1 : rp]
+		f := strings.Fields(s[rp+1:])
+		if len(f) < 22 {
+			continue
+		}
+		ppid, _ := strconv.Atoi(f[1])
+		ticks := pf(f[11]) + pf(f[12])
+		threads := pf(f[17])
+		start, _ := strconv.ParseUint(f[19], 10, 64)
+		rss := pf(f[21]) * a.pageSize
+		uid, swap := -1, 0.0
+		for _, l := range mustLines(procPath(e.Name(), "status")) {
+			if strings.HasPrefix(l, "Uid:") {
+				if ff := strings.Fields(l); len(ff) > 1 {
+					uid, _ = strconv.Atoi(ff[1])
+				}
+			} else if strings.HasPrefix(l, "VmSwap:") {
+				if ff := strings.Fields(l); len(ff) > 1 {
+					swap = pf(ff[1]) * 1024
+				}
+			}
+		}
+		var rb, wb float64
+		ioOK := false
+		for _, l := range mustLines(procPath(e.Name(), "io")) {
+			ioOK = true
+			if strings.HasPrefix(l, "read_bytes:") {
+				rb = pf(strings.TrimSpace(l[11:]))
+			} else if strings.HasPrefix(l, "write_bytes:") {
+				wb = pf(strings.TrimSpace(l[12:]))
+			}
+		}
+		cur := procPrev{start: start, ticks: ticks, rbytes: rb, wbytes: wb}
+		next[pid] = cur
+		var dCPU, dR, dW float64
+		if p, ok := a.prev[pid]; ok && p.start == start && dt > 0 {
+			dCPU = (ticks - p.ticks) / clkTck / dt * 100
+			if ioOK {
+				dR = (rb - p.rbytes) / 1024 / dt
+				dW = (wb - p.wbytes) / 1024 / dt
+			}
+		} else if !first && dt > 0 && a.bootTime > 0 && float64(start)/clkTck > uptime-dt-1 {
+			// process started during this interval: all its time is new
+			dCPU = ticks / clkTck / dt * 100
+		}
+		if dCPU < 0 {
+			dCPU = 0
+		}
+		if dR < 0 {
+			dR = 0
+		}
+		if dW < 0 {
+			dW = 0
+		}
+		grp := a.groupOf(name, ppid, pid)
+		user := a.users[uid]
+		if user == "" {
+			user = strconv.Itoa(uid)
+		}
+		for _, m := range []struct {
+			mp  map[string]*agg
+			key string
+		}{{byGroup, grp}, {byUser, user}} {
+			g := m.mp[m.key]
+			if g == nil {
+				g = &agg{}
+				m.mp[m.key] = g
+			}
+			g.cpu += dCPU
+			g.mem += rss
+			g.swap += swap
+			g.threads += threads
+			g.procs++
+			g.rd += dR
+			g.wr += dW
+		}
+		snap = append(snap, ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: f[0], CPU: dCPU,
+			RSS: rss / (1 << 20), Swap: swap / (1 << 20), Threads: int(threads), ReadKBs: dR, WriteKBs: dW,
+			Started: int64(a.bootTime + float64(start)/clkTck), Uptime: uptime - float64(start)/clkTck})
+	}
+	a.prev = next
+	a.mu.Lock()
+	a.snap = snap
+	a.mu.Unlock()
+	if first {
+		return nil
+	}
+	a.emit(b, "apps", "Applications", 20000, byGroup)
+	a.emit(b, "users", "Users", 21000, byUser)
+	return nil
+}
+
+func (a *Apps) emit(b *Batch, prefix, section string, prio int, m map[string]*agg) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	type metric struct {
+		id, title, units, typ string
+		get                   func(*agg) float64
+		div                   float64
+	}
+	metrics := []metric{
+		{"cpu", "CPU utilization", "percentage", "stacked", func(g *agg) float64 { return g.cpu }, 1},
+		{"mem", "Memory (RSS)", "MiB", "stacked", func(g *agg) float64 { return g.mem }, 1 << 20},
+		{"swap", "Swap usage", "MiB", "stacked", func(g *agg) float64 { return g.swap }, 1 << 20},
+		{"threads", "Threads", "threads", "stacked", func(g *agg) float64 { return g.threads }, 1},
+		{"processes", "Processes", "processes", "stacked", func(g *agg) float64 { return g.procs }, 1},
+		{"preads", "Disk reads", "KiB/s", "stacked", func(g *agg) float64 { return g.rd }, 1},
+		{"pwrites", "Disk writes", "KiB/s", "stacked", func(g *agg) float64 { return g.wr }, 1},
+	}
+	seen := a.seen[prefix]
+	if seen == nil {
+		seen = map[string]bool{}
+		a.seen[prefix] = seen
+	}
+	for _, k := range keys {
+		seen[k] = true
+	}
+	all := make([]string, 0, len(seen))
+	for k := range seen {
+		all = append(all, k)
+	}
+	sort.Strings(all)
+	for i, mt := range metrics {
+		id := prefix + "." + mt.id
+		c := a.charts[id]
+		if c == nil {
+			c = &model.ChartDef{ID: id, Section: section, Family: mt.id, Context: id, Title: section + " " + mt.title, Units: mt.units, Type: mt.typ, Priority: prio + i, UpdateEvery: 1, Plugin: "apps"}
+			a.charts[id] = c
+		}
+		if len(c.Dims) != len(all) {
+			c.Dims = dims(model.AlgAbsolute, 1, mt.div, all...)
+		}
+		vals := make(map[string]float64, len(all))
+		for _, k := range all {
+			if g := m[k]; g != nil {
+				vals[k] = mt.get(g)
+			} else {
+				vals[k] = 0
+			}
+		}
+		b.Emit(c, vals)
+	}
+}

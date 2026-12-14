@@ -1,0 +1,25 @@
+[Unit]
+Description=Vitals real-time monitoring agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vitals -config /etc/vitals/vitals.yaml
+Restart=on-failure
+RestartSec=2
+# Runs as root to read every process and cgroup; see README "Running unprivileged".
+User=root
+StateDirectory=vitals
+ConfigurationDirectory=vitals
+Nice=-1
+OOMScoreAdjust=-900
+LimitNOFILE=65536
+# Hardening that does not get in the way of monitoring.
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

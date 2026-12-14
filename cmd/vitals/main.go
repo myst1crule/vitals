@@ -1,0 +1,284 @@
+// Command vitals is a real-time, per-second infrastructure monitoring agent
+// with a built-in dashboard, alerting, anomaly detection and streaming.
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"vitals/internal/auth"
+	"vitals/internal/collectors"
+	"vitals/internal/config"
+	"vitals/internal/engine"
+	"vitals/internal/export"
+	"vitals/internal/health"
+	"vitals/internal/ml"
+	"vitals/internal/notify"
+	"vitals/internal/state"
+	"vitals/internal/storage"
+	"vitals/internal/stream"
+	"vitals/internal/sysinfo"
+	"vitals/internal/web"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	cfgPath := flag.String("config", "", "path to vitals.yaml (default: /etc/vitals/vitals.yaml if it exists)")
+	dataDir := flag.String("data-dir", "", "override data directory")
+	listen := flag.String("listen", "", "override listen address (e.g. :19990)")
+	version := flag.Bool("version", false, "print version and exit")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: vitals [flags] [command]\n\nCommands:\n  run                      start the agent (default)\n  reset-password <user>    set a dashboard user's password (reads it from stdin)\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if *version {
+		fmt.Println("vitals", sysinfo.Version)
+		return
+	}
+	if *cfgPath == "" {
+		if _, err := os.Stat("/etc/vitals/vitals.yaml"); err == nil {
+			*cfgPath = "/etc/vitals/vitals.yaml"
+		}
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	if *dataDir != "" {
+		cfg.DataDir = *dataDir
+	}
+	if *listen != "" {
+		cfg.Web.Listen = *listen
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		log.Fatalf("data dir: %v", err)
+	}
+	switch flag.Arg(0) {
+	case "", "run":
+		run(cfg, *cfgPath)
+	case "reset-password":
+		resetPassword(cfg, flag.Arg(1))
+	default:
+		flag.Usage()
+		os.Exit(2)
+	}
+}
+
+func resetPassword(cfg *config.Config, user string) {
+	if user == "" {
+		log.Fatal("usage: vitals reset-password <user>")
+	}
+	st, err := state.Open(filepath.Join(cfg.DataDir, "state"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprint(os.Stderr, "New password: ")
+	pw, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	pw = strings.TrimSpace(pw)
+	if len(pw) < 8 {
+		log.Fatal("password must be at least 8 characters")
+	}
+	a := auth.New(st, true, false)
+	if _, ok := st.User(user); !ok {
+		h, s := auth.HashPassword(pw)
+		if err := st.PutUser(state.User{Username: user, Role: "admin", Hash: h, Salt: s}); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("created admin user", user)
+		return
+	}
+	if err := a.SetPassword(user, pw); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("password updated (restart the agent to drop existing sessions)")
+}
+
+func run(cfg *config.Config, cfgPath string) {
+	if cfg.Collectors.ProcRoot != "" {
+		collectors.ProcRoot = cfg.Collectors.ProcRoot
+	}
+	if cfg.Collectors.SysRoot != "" {
+		collectors.SysRoot = cfg.Collectors.SysRoot
+	}
+	if cfgPath != "" {
+		log.Printf("vitals %s starting (config %s, data %s)", sysinfo.Version, cfgPath, cfg.DataDir)
+	} else {
+		log.Printf("vitals %s starting (built-in defaults, data %s)", sysinfo.Version, cfg.DataDir)
+	}
+	info := sysinfo.Detect(collectors.ProcRoot, cfg.Hostname, cfg.DataDir, cfg.Labels)
+	info.MLEnabled = cfg.ML.Enabled
+	info.URL = cfg.Web.PublicURL
+
+	mb := int64(1 << 20)
+	store, err := storage.Open(filepath.Join(cfg.DataDir, "db"), []storage.TierConfig{
+		{PagePoints: 1024, MaxBytes: cfg.Storage.Tier0MB * mb},
+		{Every: cfg.Storage.Tier1Every, PagePoints: 256, MaxBytes: cfg.Storage.Tier1MB * mb},
+		{Every: cfg.Storage.Tier2Every, PagePoints: 256, MaxBytes: cfg.Storage.Tier2MB * mb},
+	})
+	if err != nil {
+		log.Fatalf("storage: %v", err)
+	}
+	mle := ml.New(cfg.ML, store)
+	eng := engine.New(store, mle, filepath.Join(cfg.DataDir, "meta"))
+	local := eng.SetLocal(info)
+
+	st, err := state.Open(filepath.Join(cfg.DataDir, "state"))
+	if err != nil {
+		log.Fatalf("state: %v", err)
+	}
+	au := auth.New(st, config.On(cfg.Auth.Enabled, true), config.On(cfg.Auth.AnonymousRead, true))
+	if au.Enabled {
+		gen, err := au.EnsureAdmin(cfg.Auth.AdminPassword)
+		if err != nil {
+			log.Fatalf("auth: %v", err)
+		}
+		if gen != "" {
+			pf := filepath.Join(cfg.DataDir, "initial-admin-password")
+			os.WriteFile(pf, []byte(gen+"\n"), 0o600)
+			log.Printf("created dashboard user 'admin' with password %q (also saved in %s)", gen, pf)
+		}
+	}
+
+	var srv *web.Server
+	disp := notify.New(func() []notify.Channel { return srv.AllChannels() }, cfg.Web.PublicURL)
+	hl := health.New(eng, filepath.Join(cfg.DataDir, "health"), disp, st.Silences)
+	reloadAlerts := func() {
+		var defs []*health.Def
+		if config.On(cfg.Health.StockAlerts, true) {
+			defs = append(defs, health.StockDefs()...)
+		}
+		fileDefs, err := config.LoadAlertDirs(cfg.Health.Dirs)
+		if err != nil {
+			log.Printf("health: %v", err)
+		}
+		defs = append(defs, fileDefs...)
+		defs = append(defs, cfg.Health.Alerts...)
+		defs = append(defs, st.Alerts()...)
+		hl.SetDefs(defs)
+	}
+	reloadAlerts()
+
+	router := stream.NewRouter(local.GUID, web.RunLocalFunction)
+	receiver := stream.NewReceiver(eng, cfg.Stream.AcceptAPIKeys, router)
+	var sender *stream.Sender
+	if cfg.Stream.Destination != "" {
+		if cfg.Stream.APIKey == "" {
+			log.Fatal("stream: api_key is required when destination is set")
+		}
+		sender = stream.NewSender(eng, cfg.Stream.Config, router)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := make(chan struct{})
+	runner := collectors.NewRunner(local)
+	c := cfg.Collectors
+	if config.On(c.Proc, true) {
+		runner.Start(ctx, collectors.NewProc(), time.Second)
+	}
+	if config.On(c.Apps, true) {
+		runner.Start(ctx, collectors.NewApps(c.AppsGroups), time.Second)
+	}
+	if config.On(c.Cgroups, true) {
+		runner.Start(ctx, collectors.NewCgroups(), time.Second)
+	}
+	if config.On(c.Sensors, true) {
+		runner.Start(ctx, collectors.NewSensors(), time.Second)
+	}
+	runner.Start(ctx, collectors.NewAnomaly(eng), time.Second)
+	runner.Start(ctx, collectors.NewSelf(eng, runner), 5*time.Second)
+	for _, j := range c.Prometheus {
+		runner.Start(ctx, collectors.NewPrometheus(j), time.Second)
+	}
+	type mk func(collectors.ServiceJob) collectors.Collector
+	services := []struct {
+		jobs []collectors.ServiceJob
+		new  mk
+		auto []collectors.ServiceJob
+	}{
+		{c.Nginx, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewNginx(j) },
+			[]collectors.ServiceJob{{Name: "local", URL: "http://127.0.0.1/stub_status"}, {Name: "local_basic", URL: "http://127.0.0.1/basic_status"}, {Name: "local_status", URL: "http://127.0.0.1/nginx_status"}}},
+		{c.Apache, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewApache(j) },
+			[]collectors.ServiceJob{{Name: "local", URL: "http://127.0.0.1/server-status?auto"}}},
+		{c.Redis, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewRedis(j) },
+			[]collectors.ServiceJob{{Name: "local", Address: "127.0.0.1:6379"}}},
+		{c.Memcached, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewMemcached(j) },
+			[]collectors.ServiceJob{{Name: "local", Address: "127.0.0.1:11211"}}},
+		{c.HTTPCheck, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewHTTPCheck(j) }, nil},
+		{c.PortCheck, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewPortCheck(j) }, nil},
+		{c.X509Check, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewX509Check(j) }, nil},
+		{c.DNSQuery, func(j collectors.ServiceJob) collectors.Collector { return collectors.NewDNSQuery(j) }, nil},
+	}
+	for _, sv := range services {
+		for _, j := range sv.jobs {
+			runner.Start(ctx, sv.new(j), time.Second)
+		}
+		if len(sv.jobs) == 0 && config.On(c.Autodetect, true) {
+			for _, j := range sv.auto {
+				runner.StartAuto(ctx, sv.new(j), time.Second)
+			}
+		}
+	}
+	plugins := collectors.NewPluginManager(local, c.PluginDirs, 1)
+	plugins.Start(ctx)
+
+	go mle.Run(stop)
+	if config.On(cfg.Health.Enabled, true) {
+		go hl.Run(stop)
+	}
+	go eng.RunMetaSaver(stop)
+	var exporters []*export.Exporter
+	for _, x := range cfg.Exporting {
+		ex := export.New(eng, x)
+		exporters = append(exporters, ex)
+		go ex.Run(ctx)
+	}
+	if sender != nil {
+		go sender.Run(ctx)
+		log.Printf("stream: sending to %s", cfg.Stream.Destination)
+	}
+	if receiver.Enabled() {
+		log.Printf("stream: accepting children (%d api key(s))", len(cfg.Stream.AcceptAPIKeys))
+	}
+
+	srv = &web.Server{E: eng, Health: hl, Notify: disp, State: st, Auth: au, Router: router, Receiver: receiver, Sender: sender,
+		Runner: runner, Plugins: plugins, Exporters: exporters, Cfg: cfg, CfgChannels: cfg.Notifications.Channels, ReloadAlerts: reloadAlerts, Started: time.Now()}
+	hs := &http.Server{Addr: cfg.Web.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		log.Printf("dashboard listening on %s", cfg.Web.Listen)
+		var err error
+		if cfg.Web.TLSCert != "" {
+			err = hs.ListenAndServeTLS(cfg.Web.TLSCert, cfg.Web.TLSKey)
+		} else {
+			err = hs.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("web: %v", err)
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	log.Print("shutting down")
+	cancel()
+	close(stop)
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	hs.Shutdown(sctx)
+	scancel()
+	runner.Wait()
+	eng.SaveMeta(true)
+	store.Close()
+	log.Print("bye")
+}

@@ -1,0 +1,288 @@
+# Stock alerts. Override any of them by defining an alert with the same name
+# in your own health config (or from the dashboard), or disable with enabled: false.
+
+- name: cpu_usage
+  on: system.cpu
+  lookup: average -10m unaligned of user,system,softirq,irq,guest,guest_nice,nice,steal
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (75) : (85))'
+  crit: '$this > (($status == $CRITICAL) ? (85) : (95))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: System CPU utilization
+  info: Average total CPU utilization over the last 10 minutes (excluding iowait)
+  class: Utilization
+  type: System
+  component: CPU
+
+- name: cpu_iowait
+  on: system.cpu
+  lookup: average -10m unaligned of iowait
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (20) : (40))'
+  delay: up 30m down 30m multiplier 1.5 max 2h
+  units: "%"
+  summary: CPU iowait
+  info: Average CPU time spent waiting for I/O over the last 10 minutes
+  class: Latency
+  type: System
+  component: CPU
+
+- name: load_average_15
+  on: system.load
+  lookup: max -1m unaligned of load15
+  calc: '$this * 100 / $active_processors'
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (175) : (200))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: System load (15 min) per CPU core
+  info: 15-minute load average as a percentage of the number of CPU cores
+  class: Utilization
+  type: System
+  component: Load
+
+- name: ram_in_use
+  on: system.ram
+  calc: '$used * 100 / ($used + $cached + $free + $buffers)'
+  every: 10s
+  warn: '$this > (($status >= $WARNING) ? (80) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (98))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: System memory utilization
+  info: Percentage of RAM used by applications (excluding cache and buffers)
+  class: Utilization
+  type: System
+  component: Memory
+
+- name: ram_available
+  on: mem.available
+  calc: '$avail * 100 / $ram_total'
+  every: 10s
+  warn: '$this < (($status >= $WARNING) ? (15) : (10))'
+  crit: '$this < (($status == $CRITICAL) ? (10) : (5))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: Available memory
+  info: Percentage of RAM still available for new applications
+  class: Utilization
+  type: System
+  component: Memory
+
+- name: used_swap
+  on: mem.swap
+  calc: '($used + $free) > 0 ? ($used * 100 / ($used + $free)) : 0'
+  every: 10s
+  warn: '$this > (($status >= $WARNING) ? (80) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (98))'
+  delay: up 30s down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: Swap utilization
+  info: Percentage of swap space in use
+  class: Utilization
+  type: System
+  component: Memory
+
+- name: oom_kill
+  on: mem.oom_kill
+  lookup: sum -30m unaligned
+  every: 5m
+  warn: '$this > 0'
+  delay: down 10m
+  units: kills
+  summary: Out-of-memory kills
+  info: Number of processes killed by the kernel OOM killer in the last 30 minutes
+  class: Errors
+  type: System
+  component: Memory
+
+- name: disk_space_usage
+  on: disk.space
+  calc: '($avail + $used) > 0 ? ($used * 100 / ($avail + $used)) : 0'
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (80) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (98))'
+  delay: up 1m down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: Disk space usage of ${mount_point}
+  info: Percentage of disk space used on ${mount_point}
+  class: Utilization
+  type: System
+  component: Disk
+
+- name: disk_inode_usage
+  on: disk.inodes
+  calc: '($avail + $used) > 0 ? ($used * 100 / ($avail + $used)) : 0'
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (80) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (98))'
+  delay: up 1m down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: Inode usage of ${mount_point}
+  info: Percentage of file inodes used on ${mount_point}
+  class: Utilization
+  type: System
+  component: Disk
+
+- name: disk_utilization
+  on: disk.util
+  lookup: average -10m unaligned
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (90) : (98))'
+  delay: down 15m multiplier 1.2 max 1h
+  units: "%"
+  summary: Disk ${disk} utilization
+  info: Average percentage of time disk ${disk} was busy over the last 10 minutes
+  class: Utilization
+  type: System
+  component: Disk
+
+- name: interface_inbound_errors
+  on: net.errors
+  lookup: sum -10m unaligned absolute of inbound
+  every: 1m
+  warn: '$this >= 5'
+  delay: down 1h multiplier 1.5 max 2h
+  units: errors
+  summary: Inbound errors on ${device}
+  info: Number of inbound errors on network interface ${device} in the last 10 minutes
+  class: Errors
+  type: Network
+  component: Network
+
+- name: interface_outbound_errors
+  on: net.errors
+  lookup: sum -10m unaligned absolute of outbound
+  every: 1m
+  warn: '$this >= 5'
+  delay: down 1h multiplier 1.5 max 2h
+  units: errors
+  summary: Outbound errors on ${device}
+  info: Number of outbound errors on network interface ${device} in the last 10 minutes
+  class: Errors
+  type: Network
+  component: Network
+
+- name: tcp_listen_overflows
+  on: ipv4.tcplistenissues
+  lookup: average -1m unaligned absolute of overflows
+  every: 10s
+  warn: '$this > 1'
+  crit: '$this > (($status == $CRITICAL) ? (0) : (5))'
+  delay: up 0 down 5m multiplier 1.5 max 1h
+  units: overflows/s
+  summary: TCP accept queue overflows
+  info: Average number of overflows in the TCP accept queues over the last minute
+  class: Workload
+  type: Network
+  component: TCP
+
+- name: file_descriptors_utilization
+  on: system.file_nr_utilization
+  lookup: max -1m unaligned of used
+  every: 1m
+  warn: '$this > (($status >= $WARNING) ? (85) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (95))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: System file descriptors utilization
+  info: Percentage of the system-wide file descriptor limit in use
+  class: Utilization
+  type: System
+  component: Files
+
+- name: conntrack_utilization
+  on: netfilter.conntrack_sockets
+  calc: '$max > 0 ? ($connections * 100 / $max) : 0'
+  every: 10s
+  warn: '$this > (($status >= $WARNING) ? (85) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (95))'
+  delay: down 5m multiplier 1.5 max 1h
+  units: "%"
+  summary: Connection tracking table utilization
+  info: Percentage of the netfilter connection tracking table in use
+  class: Utilization
+  type: Network
+  component: Netfilter
+
+- name: node_anomaly_rate
+  on: anomaly_detection.anomaly_rate
+  lookup: average -2m unaligned of anomaly_rate
+  every: 30s
+  warn: '$this > (($status >= $WARNING) ? (5) : (10))'
+  delay: down 10m
+  units: "%"
+  summary: Node anomaly rate
+  info: Percentage of the node's metrics that machine learning flagged as anomalous over the last 2 minutes
+  class: Anomaly
+  type: System
+  component: ML
+
+- name: container_mem_utilization
+  on: cgroup.mem_utilization
+  lookup: average -1m unaligned of utilization
+  every: 10s
+  warn: '$this > (($status >= $WARNING) ? (80) : (90))'
+  crit: '$this > (($status == $CRITICAL) ? (90) : (98))'
+  delay: down 15m multiplier 1.5 max 1h
+  units: "%"
+  summary: Container ${container_name} memory utilization
+  info: Memory used by container ${container_name} as a percentage of its limit
+  class: Utilization
+  type: Containers
+  component: Memory
+
+- name: httpcheck_web_service_up
+  on: httpcheck.status
+  lookup: average -1m unaligned percentage of success
+  every: 10s
+  warn: '$this < (($status >= $WARNING) ? (90) : (75))'
+  crit: '$this < (($status == $CRITICAL) ? (50) : (25))'
+  delay: down 5m multiplier 1.5 max 1h
+  units: "%"
+  summary: HTTP check success rate
+  info: Percentage of successful HTTP checks over the last minute
+  class: Errors
+  type: Web Server
+  component: HTTP endpoint
+
+- name: httpcheck_web_service_slow
+  on: httpcheck.response_time
+  lookup: average -3m unaligned of time
+  every: 10s
+  warn: '$this > (($status >= $WARNING) ? (1500) : (2000))'
+  delay: down 5m multiplier 1.5 max 1h
+  units: ms
+  summary: HTTP check response time
+  info: Average HTTP response time over the last 3 minutes
+  class: Latency
+  type: Web Server
+  component: HTTP endpoint
+
+- name: portcheck_connection_fails
+  on: portcheck.status
+  lookup: average -5m unaligned percentage of success
+  every: 10s
+  warn: '$this < (($status >= $WARNING) ? (90) : (75))'
+  crit: '$this < (($status == $CRITICAL) ? (50) : (25))'
+  delay: down 5m multiplier 1.5 max 1h
+  units: "%"
+  summary: TCP port check success rate
+  info: Percentage of successful TCP connections over the last 5 minutes
+  class: Errors
+  type: Network
+  component: TCP endpoint
+
+- name: x509check_days_until_expiration
+  on: x509check.time_until_expiration
+  lookup: min -10m unaligned of expiry
+  every: 10m
+  warn: '$this < 14'
+  crit: '$this < 7'
+  units: days
+  summary: TLS certificate expiry
+  info: Days until the TLS certificate expires
+  class: Errors
+  type: Certificates
+  component: x509 certificate
