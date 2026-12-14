@@ -27,6 +27,7 @@ import (
 	"vitals/internal/health"
 	"vitals/internal/model"
 	"vitals/internal/notify"
+	"vitals/internal/plugind"
 	"vitals/internal/state"
 	"vitals/internal/stream"
 	"vitals/internal/sysinfo"
@@ -46,7 +47,7 @@ type Server struct {
 	Receiver     *stream.Receiver
 	Sender       *stream.Sender
 	Runner       *collectors.Runner
-	Plugins      *collectors.PluginManager
+	Plugins      *plugind.Manager
 	Exporters    []*export.Exporter
 	Cfg          *config.Config
 	CfgChannels  []notify.Channel
@@ -132,6 +133,13 @@ func (s *Server) Handler() http.Handler {
 	// functions
 	s.api("GET /api/v1/functions", V, s.functionList)
 	s.api("GET /api/v1/function", V, s.function)
+
+	// external plugins and their collector jobs
+	s.api("GET /api/v1/plugins", M, func(http.ResponseWriter, *http.Request, auth.Identity) (any, error) {
+		return map[string]any{"enabled": s.Plugins.Enabled(), "plugins": s.Plugins.Status(), "jobs": s.Plugins.Configs()}, nil
+	})
+	s.api("POST /api/v1/plugins/{name}/restart", A, s.restartPlugin)
+	s.api("POST /api/v1/plugins/config", A, s.pluginConfigCommand)
 
 	// users, tokens, audit
 	s.api("GET /api/v1/users", A, s.users)
@@ -392,6 +400,7 @@ type nodeOut struct {
 	Since     int64  `json:"since"`
 	LastSeen  int64  `json:"last_seen"`
 	Via       string `json:"via,omitempty"`
+	Virtual   string `json:"virtual,omitempty"` // plugin that defines this virtual node
 	Charts    int    `json:"charts"`
 	Warning   int    `json:"alerts_warning"`
 	Critical  int    `json:"alerts_critical"`
@@ -404,8 +413,14 @@ func (s *Server) nodes(w http.ResponseWriter, r *http.Request, _ auth.Identity) 
 	for _, h := range s.E.Hosts() {
 		on, since, last, via := h.Status()
 		c := counts[h.GUID()]
-		out = append(out, nodeOut{HostInfo: h.Info(), Local: h.Local, Online: on || h.Local, Since: since, LastSeen: last, Via: via,
-			Charts: len(h.Charts()), Warning: c[0], Critical: c[1], Functions: s.Router.Reachable(h.GUID())})
+		info := h.Info()
+		virtual := h.Virtual()
+		if virtual == "" && info.Labels["_virtual_node"] == "true" {
+			// a child's virtual node, streamed to this parent
+			virtual = info.Labels["_collected_by"]
+		}
+		out = append(out, nodeOut{HostInfo: info, Local: h.Local, Online: on || h.Local, Since: since, LastSeen: last, Via: via,
+			Virtual: virtual, Charts: len(h.Charts()), Warning: c[0], Critical: c[1], Functions: s.Router.Reachable(h.GUID())})
 	}
 	return out, nil
 }
@@ -914,27 +929,205 @@ func (s *Server) function(w http.ResponseWriter, r *http.Request, id auth.Identi
 	}
 	args := map[string]string{}
 	for k, v := range r.URL.Query() {
-		if k != "host" && k != "name" && len(v) > 0 {
+		if k != "host" && k != "name" && len(v) > 0 && !strings.HasPrefix(k, "__") {
 			args[k] = v[0]
 		}
 	}
+	// the node checks plugin functions' access against the caller's role
+	args["__level"] = strconv.Itoa(id.Level)
+	args["__user"] = id.User
 	name := r.URL.Query().Get("name")
-	raw, err := s.Router.Call(h.GUID(), name, args, 30*time.Second)
+	raw, err := s.Router.Call(h.GUID(), name, args, 2*time.Minute+10*time.Second)
 	if err != nil {
 		return nil, httpError{502, err.Error()}
 	}
-	if name == "logs" {
-		s.audit(r, id, "function.logs", h.Info().Hostname, args["query"])
+	if name == "logs" || name == "systemd-journal" || strings.HasSuffix(name, ":systemd-journal") {
+		s.audit(r, id, "function."+name, h.Info().Hostname, args["query"])
 	}
 	return json.RawMessage(raw), nil
 }
 
-// RunLocalFunction executes a function on this node (used by the router).
-func RunLocalFunction(name string, args map[string]string) (any, error) {
-	if name == "__list" {
-		return functions.List(), nil
+func (s *Server) restartPlugin(w http.ResponseWriter, r *http.Request, id auth.Identity) (any, error) {
+	name := r.PathValue("name")
+	if err := s.Plugins.RestartPlugin(name); err != nil {
+		return nil, bad("%s", err.Error())
 	}
-	return functions.Run(name, args)
+	s.audit(r, id, "plugin.restart", name, "")
+	return nil, nil
+}
+
+// pluginConfigCommand runs a dynamic configuration command (enable, disable,
+// restart, get, schema, ...) on a collector job or module of a plugin.
+func (s *Server) pluginConfigCommand(w http.ResponseWriter, r *http.Request, id auth.Identity) (any, error) {
+	cfgID, cmd := r.URL.Query().Get("id"), r.URL.Query().Get("cmd")
+	if cfgID == "" || cmd == "" || strings.ContainsAny(cfgID+cmd, " \t\n\"'") {
+		return nil, bad("id and cmd are required")
+	}
+	var payload []byte
+	if r.ContentLength > 0 {
+		b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			return nil, bad("%s", err.Error())
+		}
+		if !json.Valid(b) {
+			return nil, bad("the payload must be JSON")
+		}
+		payload = b
+	}
+	res, err := s.Plugins.ConfigCommand(cfgID, cmd, payload, "role=admin,user="+id.User)
+	if err != nil {
+		return nil, bad("%s", err.Error())
+	}
+	if cmd != "get" && cmd != "schema" && cmd != "userconfig" {
+		s.audit(r, id, "plugin.config."+cmd, cfgID, "")
+	}
+	out := map[string]any{"status": res.Code, "content_type": res.ContentType}
+	if json.Valid(res.Body) {
+		out["body"] = json.RawMessage(res.Body)
+	} else {
+		out["body"] = string(res.Body)
+	}
+	return out, nil
+}
+
+// LocalFunctions returns the function runner of this node: the built-in
+// functions, plus the functions registered by external plugins.
+func LocalFunctions(pm *plugind.Manager, localGUID string) func(string, map[string]string) (any, error) {
+	return func(name string, args map[string]string) (any, error) {
+		level, _ := strconv.Atoi(args["__level"])
+		if level == 0 {
+			level = auth.RoleViewer
+		}
+		user, host := args["__user"], args["__host"]
+		for k := range args {
+			if strings.HasPrefix(k, "__") {
+				delete(args, k)
+			}
+		}
+		// a virtual node has only the functions its plugin registered on it:
+		// the built-in ones would describe this machine, not that node
+		virtual := host != "" && host != localGUID
+		if name == "__list" {
+			return functionCatalog(pm, host, virtual), nil
+		}
+		if functions.IsBuiltin(name) && !virtual {
+			return functions.Run(name, args)
+		}
+		if pm == nil {
+			return nil, fmt.Errorf("unknown function %q", name)
+		}
+		return runPluginFunction(pm, host, virtual, name, args, level, user)
+	}
+}
+
+// functionCatalog lists the functions of a node: the built-in ones (not on
+// virtual nodes) and those plugins registered on it. A plugin function whose
+// name a built-in one already uses is listed as "plugin:name".
+func functionCatalog(pm *plugind.Manager, host string, virtual bool) []functions.Info {
+	out := []functions.Info{}
+	if !virtual {
+		out = functions.List()
+	}
+	for i := range out {
+		out[i].Source = "built-in"
+		out[i].MinRole = "viewer"
+		switch out[i].Name {
+		case "processes", "network-connections":
+			out[i].Refresh = 5
+		case "systemd-services", "mount-points":
+			out[i].Refresh = 15
+		}
+	}
+	if pm == nil {
+		return out
+	}
+	for _, f := range pm.FunctionsOn(host) {
+		name := f.Name
+		if functions.IsBuiltin(name) && !virtual {
+			name = f.Plugin + ":" + name
+		}
+		refresh := 0
+		if strings.Contains(f.Tags, "top") {
+			refresh = 10
+		}
+		out = append(out, functions.Info{Name: name, Title: functionTitle(f.Name), Description: f.Help, Source: f.Plugin + ".plugin",
+			Tags: f.Tags, MinRole: roleName(f.MinLevel), Refresh: refresh})
+	}
+	return out
+}
+
+func roleName(level int) string {
+	switch {
+	case level >= auth.RoleAdmin:
+		return "admin"
+	case level >= auth.RoleManager:
+		return "manager"
+	}
+	return "viewer"
+}
+
+// functionTitle makes "mysql:top-queries" read "MySQL: top queries".
+func functionTitle(name string) string {
+	mod, rest, ok := strings.Cut(name, ":")
+	human := func(s string) string {
+		s = strings.NewReplacer("-", " ", "_", " ").Replace(s)
+		if s == "" {
+			return s
+		}
+		return strings.ToUpper(s[:1]) + s[1:]
+	}
+	if !ok {
+		return human(name)
+	}
+	return model.SectionForContext(mod) + ": " + strings.ToLower(human(rest)[:1]) + human(rest)[1:]
+}
+
+func runPluginFunction(pm *plugind.Manager, host string, virtual bool, name string, args map[string]string, level int, user string) (any, error) {
+	fname := name
+	if !pm.HasFunction(host, fname) && !virtual {
+		if _, rest, ok := strings.Cut(name, ":"); ok && functions.IsBuiltin(rest) {
+			fname = rest
+		}
+	}
+	who := "role=" + roleName(level)
+	if user != "" {
+		who += ",user=" + user
+	}
+	res, err := pm.CallFunction(host, fname, args, level, who)
+	if err != nil {
+		if errors.Is(err, plugind.ErrNoFunction) {
+			return nil, fmt.Errorf("unknown function %q", name)
+		}
+		return nil, err
+	}
+	t, convErr := functions.FromNetdata(name, res.Code, res.ContentType, res.Body)
+	if convErr != nil && len(args) == 0 {
+		// the function may need parameters: ask for them and use their defaults
+		info, err := pm.CallFunction(host, fname, map[string]string{"info": ""}, level, who)
+		if err == nil {
+			if sel := functions.RequiredSelectors(info.Body); len(sel) > 0 {
+				args = functions.DefaultArgs(sel)
+				if res2, err := pm.CallFunction(host, fname, args, level, who); err == nil {
+					t, convErr = functions.FromNetdata(name, res2.Code, res2.ContentType, res2.Body)
+					if t != nil && len(t.Selectors) == 0 {
+						t.Selectors = sel
+					}
+				}
+			}
+		}
+	}
+	if convErr != nil {
+		return nil, convErr
+	}
+	for i := range t.Selectors {
+		if v, ok := args[t.Selectors[i].ID]; ok {
+			t.Selectors[i].Selected = v
+		}
+	}
+	t.Title = functionTitle(fname)
+	t.Source = "plugin"
+	t.Updated = time.Now().Unix()
+	return t, nil
 }
 
 // ---- users & tokens ----

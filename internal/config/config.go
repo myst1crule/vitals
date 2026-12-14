@@ -14,6 +14,7 @@ import (
 	"vitals/internal/health"
 	"vitals/internal/ml"
 	"vitals/internal/notify"
+	"vitals/internal/plugind"
 	"vitals/internal/stream"
 )
 
@@ -84,6 +85,10 @@ type Config struct {
 	} `yaml:"stream"`
 
 	Exporting []export.Config `yaml:"exporting"`
+
+	// Plugins configures external collectors: Netdata's plugins (go.d,
+	// python.d, charts.d, ...) and custom ones speaking the same protocol.
+	Plugins plugind.Config `yaml:"plugins"`
 }
 
 // On returns *b or def when unset.

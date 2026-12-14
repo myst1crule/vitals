@@ -1,4 +1,5 @@
-// Functions: live tables executed on a node (processes, connections, logs, services, mounts).
+// Functions: live tables executed on a node (processes, connections, logs, services, mounts),
+// plus the functions external plugins register (go.d, apps, systemd-journal, ...).
 
 import { h, api, qs, icon, fmtNum, fmtTime, fmtDuration, fmtUnits, debounce } from '../util.js';
 import { S, on, nodeName } from '../state.js';
@@ -14,6 +15,8 @@ export default function functionsView(root, params) {
   let timer = null;
   let gen = 0;
   const facetSel = {};
+  const selArgs = {}; // function -> { selector id: value }
+  const selEl = h('div', { class: 'row wrap mb' });
 
   const nodeSel = h('select', { onchange: () => { host = nodeSel.value; loadList(); } });
   const tabs = h('div', { class: 'tabs' });
@@ -26,7 +29,7 @@ export default function functionsView(root, params) {
   root.append(
     h('div', { class: 'page-head' }, h('h1', null, 'Functions'), h('span', { class: 'sub' }, 'Live data pulled from the node on demand, for any node, through streaming parents.'),
       h('span', { class: 'grow' }), h('label', { class: 'field', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, 'Node', nodeSel)),
-    tabs, paramsEl,
+    tabs, paramsEl, selEl,
     h('div', { class: 'row mb' }, filter, h('span', { class: 'grow' }), info, h('label', { class: 'check' }, autoChk, 'Auto-refresh'),
       h('button', { class: 'btn sm', onclick: () => run() }, icon('refresh'), 'Refresh')),
     facetsEl, box);
@@ -46,7 +49,11 @@ export default function functionsView(root, params) {
   }
 
   function renderTabs() {
-    tabs.replaceChildren(...list.map(f => h('button', { class: f.name === fname ? 'on' : '', title: f.description, onclick: () => { location.hash = '#/functions/' + f.name; } }, f.title)));
+    tabs.replaceChildren(...list.map(f => h('button', {
+      class: f.name === fname ? 'on' : '',
+      title: [f.description, f.source && f.source !== 'built-in' ? 'From ' + f.source : ''].filter(Boolean).join('\n'),
+      onclick: () => { location.hash = '#/functions/' + f.name; },
+    }, f.title)));
   }
 
   const P = {};
@@ -65,19 +72,36 @@ export default function functionsView(root, params) {
       paramsEl.append(h('label', { class: 'field' }, p, el));
     }
     paramsEl.append(h('button', { class: 'btn primary', style: { alignSelf: 'flex-end' }, onclick: () => run() }, icon('search'), 'Run'));
-    autoChk.checked = !!AUTO[fname];
+    autoChk.checked = !!refreshOf(fname);
+  }
+
+  function refreshOf(name) {
+    const f = list.find(x => x.name === name);
+    return (f && f.refresh) || AUTO[name] || 0;
+  }
+
+  // Selectors are parameters a plugin function asks for (e.g. which job or database).
+  function renderSelectors(t) {
+    const sels = t.selectors || [];
+    selEl.replaceChildren(...sels.map(sv => {
+      const sel = h('select', { onchange: () => { (selArgs[fname] = selArgs[fname] || {})[sv.id] = sel.value; run(); } },
+        sv.options.map(o => h('option', { value: o.id, selected: o.id === sv.selected }, o.name)));
+      return h('label', { class: 'field', title: sv.help || '' }, sv.name, sel);
+    }));
   }
 
   async function run() {
     const my = ++gen;
     const args = { host, name: fname };
     for (const [k, el] of Object.entries(P)) if (el.value) args[k] = el.value;
+    Object.assign(args, selArgs[fname] || {});
     info.textContent = 'Running…';
     try {
       const t = await api('function?' + qs(args));
       if (my !== gen) return;
       if (!table || table.name !== t.name) { sortKey = t.sort; desc = t.desc; for (const k of Object.keys(facetSel)) delete facetSel[k]; }
       table = t;
+      renderSelectors(t);
       info.textContent = `${t.rows.length} rows · ${fmtTime(t.updated || Date.now() / 1000)}`;
       draw();
     } catch (e) {
@@ -90,7 +114,8 @@ export default function functionsView(root, params) {
 
   function schedule() {
     clearTimeout(timer);
-    if (autoChk.checked && AUTO[fname] && root.isConnected) timer = setTimeout(() => { if (!document.hidden) run(); else schedule(); }, AUTO[fname] * 1000);
+    const every = refreshOf(fname);
+    if (autoChk.checked && every && root.isConnected) timer = setTimeout(() => { if (!document.hidden) run(); else schedule(); }, every * 1000);
   }
 
   function cell(col, v) {
@@ -150,7 +175,7 @@ export default function functionsView(root, params) {
   return {
     update(p) {
       const n = p[0] || 'processes';
-      if (n !== fname) { fname = n; table = null; renderTabs(); renderParams(); run(); }
+      if (n !== fname) { fname = n; table = null; selEl.replaceChildren(); renderTabs(); renderParams(); run(); }
       return true;
     },
     destroy() { gen++; clearTimeout(timer); unsubs.forEach(u => u()); },

@@ -89,10 +89,9 @@ export function setUnauthorizedHandler(fn) { onUnauthorized = fn; }
 
 export async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
-  if (opts.body !== undefined) {
-    init.body = JSON.stringify(opts.body);
-    init.headers['Content-Type'] = 'application/json';
-  }
+  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
+  // The server requires this on every write, with or without a body.
+  if (opts.body !== undefined || init.method !== 'GET') init.headers['Content-Type'] = 'application/json';
   if (opts.signal) init.signal = opts.signal;
   const res = await fetch('api/v1/' + path, init);
   let data = null;

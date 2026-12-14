@@ -17,9 +17,10 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Notifications | Webhook, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie, Splunk On-Call, Alertmanager, ntfy, Gotify, Pushover, Mattermost, Rocket.Chat, Google Chat, Matrix, Twilio SMS, email (SMTP) and custom scripts. All of them, any number of channels, with routing filters. |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
 | Multi-node views | Every chart can aggregate any set of nodes, grouped by dimension, node or instance. |
-| Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, on any node, including through parents. |
+| Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
 | Access control | Users with roles (viewer, manager, admin), API tokens, anonymous read-only mode, audit log of every change. |
-| Integrations | Prometheus scraping and `/allmetrics` endpoint, external plugins (Netdata-compatible protocol), exporting to Graphite, OpenTSDB, InfluxDB, JSON and Prometheus remote write. |
+| Netdata collectors | Netdata's own plugins (go.d with its 100+ modules, python.d, charts.d, ebpf, systemd-journal, network-viewer, custom `*.plugin`) run unmodified, with their functions, virtual nodes and collector jobs. See [Netdata collectors](#netdata-collectors). |
+| Integrations | Prometheus scraping and `/allmetrics` endpoint, exporting to Graphite, OpenTSDB, InfluxDB, JSON and Prometheus remote write. |
 
 <p>
   <img src="docs/screenshots/anomalies.png" width="32%" alt="Anomaly advisor">
@@ -142,7 +143,33 @@ For each dimension Vitals trains a small k-means model (k=2) on six features (th
 - **Built in**: `/proc` and `/sys` (CPU, interrupts, memory, PSI, disks, filesystems, network, TCP/UDP, sockets, softnet, conntrack, entropy, ZFS ARC), applications and users, cgroups (Docker, Podman, Kubernetes/CRI, LXC, systemd services), hardware sensors and batteries.
 - **Service collectors** (auto-detected on localhost, or configured): nginx, Apache, Redis, Memcached, HTTP checks, TCP port checks, TLS certificate expiry, DNS queries.
 - **Prometheus**: scrape any `/metrics` endpoint; counters become rates, each metric family becomes a chart.
-- **External plugins**: any executable named `*.plugin` in a plugin directory, speaking the Netdata external plugin text protocol on stdout (`CHART`, `DIMENSION`, `BEGIN`, `SET`, `END`, `DISABLE`). Existing Netdata `.plugin` executables work. See [`examples/plugins/example.plugin`](examples/plugins/example.plugin).
+- **External plugins**: Netdata's collectors, and any executable named `*.plugin` that speaks Netdata's plugins.d text protocol on stdout. See [`examples/plugins/example.plugin`](examples/plugins/example.plugin) and the next section.
+
+## Netdata collectors
+
+Vitals runs Netdata's external plugins as Netdata does, so the collectors you already use keep working: go.d.plugin (MySQL, PostgreSQL, Redis, nginx, SNMP, Kubernetes, ...), python.d.plugin, charts.d.plugin, ebpf.plugin, systemd-journal.plugin, network-viewer.plugin, ipmi.plugin and your own `*.plugin` programs.
+
+**Getting the plugins.** Vitals looks for them where Netdata installs them (distribution packages, `/opt/netdata`, `/usr/local`). If Netdata is already installed, stop the agent so the collectors do not run twice (`systemctl disable --now netdata`) and Vitals takes over its plugins and configuration. Without Netdata, install only its plugins:
+
+```sh
+sudo ./packaging/netdata-plugins.sh          # latest release; or give a version, e.g. v2.13.0
+```
+
+This downloads Netdata's official static build, checks its SHA-256, and unpacks just the plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute.
+
+**Configuring collectors.** Exactly as for Netdata: `go.d/*.conf`, `python.d/*.conf`, `charts.d/*.conf` in the Netdata configuration directory (`/etc/netdata`, `/opt/netdata/etc/netdata`, or `/opt/vitals/netdata/etc/netdata`). `[plugins]` and `[plugin:NAME]` in `netdata.conf` are honoured; the `plugins:` section of `vitals.yaml` overrides them (enable or disable a plugin, its frequency, extra arguments).
+
+**What works:**
+
+- The whole plugins.d protocol: charts and dimensions with every algorithm, chart and host labels, float values, counter wrap-around, obsolete charts (removed after an hour), `TRUST_DURATIONS`, `DISABLE` and `EXIT`.
+- Variables (`VARIABLE`) are usable in Vitals alerts, e.g. `warn: $this > $max_connections * 0.8`.
+- Virtual nodes (`HOST_DEFINE`): SNMP devices and other remote systems a plugin monitors appear as nodes of their own, stream to parents, and go stale when the plugin stops reporting them.
+- Functions: whatever a plugin registers (database top queries, running queries, deadlock and error details, `systemd-journal`, `network-connections`, ...) appears on the Functions page with its tables, filters and selectors, on the local node and through parents.
+- Collector jobs (dynamic configuration): go.d waits for the agent to confirm each job before collecting; Vitals confirms them, remembers the jobs you disable, and lists every job in *Settings → Plugins* with its status, configuration, and Enable / Disable / Restart buttons.
+- Netdata's restart rules: a plugin that exits after collecting is restarted, one that fails before producing anything, or keeps failing, is disabled with its last log lines shown.
+- The environment Netdata gives plugins (`NETDATA_USER_CONFIG_DIR`, `NETDATA_STOCK_CONFIG_DIR`, `NETDATA_LIB_DIR`, `NETDATA_HOST_PREFIX`...). Their state lives in `<data_dir>/netdata`.
+
+**Differences.** Collector jobs cannot be added or edited from the dashboard: edit the `.conf` files and restart the plugin. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d/*.conf` alerts are not imported: write Vitals alerts on the plugin's contexts instead (e.g. `on: mysql.queries`).
 
 ## Exporting
 
@@ -172,6 +199,7 @@ All endpoints are under `/api/v1`, return JSON, and accept the session cookie or
 | `GET notifications/types`, `GET/POST/DELETE notifications/channels`, `POST notifications/channels/{id}/test`, `GET notifications/history` | notifications |
 | `GET/POST/DELETE dashboards` | custom dashboards |
 | `GET functions?host=`, `GET function?host=&name=&…` | functions |
+| `GET plugins`, `POST plugins/{name}/restart`, `POST plugins/config?id=&cmd=` | external plugins and their collector jobs (`cmd`: `get`, `enable`, `disable`, `restart`, `schema`...) |
 | `GET/POST/DELETE users`, `GET/POST/DELETE tokens`, `GET audit` | administration |
 | `GET allmetrics`, `GET badge.svg?host=&chart=` or `&alarm=` | Prometheus export, embeddable SVG badges |
 
@@ -200,7 +228,8 @@ cmd/vitals            entry point and wiring
 internal/storage      tiered time-series database
 internal/ml           anomaly detection
 internal/engine       hosts, charts, ingestion, queries, correlations
-internal/collectors   data collection, plugins, Prometheus, services
+internal/collectors   data collection, Prometheus, services
+internal/plugind      external plugins: Netdata's plugins.d protocol, jobs, functions, virtual nodes
 internal/health       alert expressions, evaluation, log
 internal/notify       notification integrations
 internal/stream       parent/child streaming and function routing
@@ -222,4 +251,4 @@ The dashboard is plain ES modules in `internal/web/static/js` (no build step), e
 
 ## Not included (yet)
 
-Linux is the only supported platform for system collection (the agent itself builds anywhere Go does). There is no single sign-on (OIDC/SAML), no eBPF collectors, no Windows or macOS collectors and no mobile app. Kubernetes is covered through cgroups and Prometheus scraping, without dedicated kube-state collectors.
+Linux is the only supported platform for system collection (the agent itself builds anywhere Go does). There is no single sign-on (OIDC/SAML), no Windows or macOS collectors and no mobile app; eBPF metrics come from Netdata's ebpf.plugin. Kubernetes is covered through cgroups and Prometheus scraping, without dedicated kube-state collectors.

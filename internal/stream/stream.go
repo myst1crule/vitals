@@ -75,6 +75,9 @@ type fnResult struct {
 type Router struct {
 	local func() string
 	run   func(name string, args map[string]string) (any, error)
+	// IsLocal reports nodes other than the local one whose functions run
+	// here (virtual nodes defined by local collectors). Optional.
+	IsLocal func(guid string) bool
 
 	mu      sync.Mutex
 	routes  map[string]string // node guid -> connection (sender guid)
@@ -116,7 +119,7 @@ func (r *Router) dropConn(conn string) {
 
 // Reachable reports whether functions can be run on host.
 func (r *Router) Reachable(host string) bool {
-	if host == r.local() {
+	if host == r.local() || r.IsLocal != nil && r.IsLocal(host) {
 		return true
 	}
 	r.mu.Lock()
@@ -127,8 +130,18 @@ func (r *Router) Reachable(host string) bool {
 
 // Call runs a function on host and returns its JSON result.
 func (r *Router) Call(host, name string, args map[string]string, timeout time.Duration) (json.RawMessage, error) {
-	if host == "" || host == r.local() {
-		v, err := r.run(name, args)
+	if host == "" || host == r.local() || r.IsLocal != nil && r.IsLocal(host) {
+		// tell the runner which node the call is for (this agent or one of
+		// its virtual nodes)
+		a := make(map[string]string, len(args)+1)
+		for k, v := range args {
+			a[k] = v
+		}
+		if host == "" {
+			host = r.local()
+		}
+		a["__host"] = host
+		v, err := r.run(name, a)
 		if err != nil {
 			return nil, err
 		}
@@ -455,7 +468,7 @@ func NewSender(e *engine.Engine, cfg Config, router *Router) *Sender {
 func ptr[T any](v T) *T { return &v }
 
 func (s *Sender) wants(h *engine.Host) bool {
-	return h.Local || (s.cfg.ForwardChildren && h.Online())
+	return h.Local || h.Virtual() != "" || (s.cfg.ForwardChildren && h.Online())
 }
 
 func (s *Sender) enqueue(m *Msg) {

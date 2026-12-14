@@ -51,6 +51,8 @@ type Host struct {
 	lastSeen  int64
 	dirty     bool
 	streamVia string
+	virtual   string // collector that defines this virtual node, if any
+	vars      map[string]float64
 }
 
 // Chart is one chart instance on a host.
@@ -64,6 +66,7 @@ type Chart struct {
 	lastT     int64
 	prevT     int64
 	excludeML bool
+	vars      map[string]float64
 }
 
 // Dim is one dimension of a chart.
@@ -71,6 +74,7 @@ type Dim struct {
 	Def      model.DimDef
 	Key      string
 	prevRaw  float64
+	maxRaw   float64
 	hasPrev  bool
 	last     float64
 	lastT    int64
@@ -195,6 +199,28 @@ func (e *Engine) RemoveHost(guid string) bool {
 	return true
 }
 
+// RemoveChart forgets a chart's metadata (its stored data ages out normally).
+func (h *Host) RemoveChart(id string) {
+	h.mu.Lock()
+	if _, ok := h.charts[id]; ok {
+		delete(h.charts, id)
+		h.dirty = true
+	}
+	h.mu.Unlock()
+}
+
+// CleanupObsolete removes charts marked obsolete whose last data is older
+// than maxAge seconds, on every node.
+func (e *Engine) CleanupObsolete(now, maxAge int64) {
+	for _, h := range e.Hosts() {
+		for _, c := range h.Charts() {
+			if d := c.Def(); d.Obsolete && now-c.LastT() > maxAge {
+				h.RemoveChart(d.ID)
+			}
+		}
+	}
+}
+
 // ---- Host ----
 
 // Info returns a copy of the node info.
@@ -206,6 +232,59 @@ func (h *Host) Info() model.HostInfo {
 
 // GUID returns the node id.
 func (h *Host) GUID() string { return h.Info().GUID }
+
+// SetVirtual marks a node as a virtual node defined by a local collector
+// (for example a network device monitored over SNMP). Its data is collected
+// here, so it is streamed to a parent like the local node.
+func (h *Host) SetVirtual(by string) {
+	h.mu.Lock()
+	h.virtual = by
+	h.dirty = true
+	h.mu.Unlock()
+}
+
+// Virtual returns the collector that defines this virtual node ("" if it is not one).
+func (h *Host) Virtual() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.virtual
+}
+
+// MergeLabels adds or replaces node labels.
+func (h *Host) MergeLabels(l map[string]string) {
+	if len(l) == 0 {
+		return
+	}
+	h.mu.Lock()
+	n := make(map[string]string, len(h.info.Labels)+len(l))
+	for k, v := range h.info.Labels {
+		n[k] = v
+	}
+	for k, v := range l {
+		n[k] = v
+	}
+	h.info.Labels = n
+	h.dirty = true
+	h.mu.Unlock()
+}
+
+// SetVar sets a node-scoped variable (usable in alert expressions).
+func (h *Host) SetVar(name string, v float64) {
+	h.mu.Lock()
+	if h.vars == nil {
+		h.vars = map[string]float64{}
+	}
+	h.vars[name] = v
+	h.mu.Unlock()
+}
+
+// Var returns a node-scoped variable.
+func (h *Host) Var(name string) (float64, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	v, ok := h.vars[name]
+	return v, ok
+}
 
 // Online reports whether the node is currently sending data.
 func (h *Host) Online() bool {
@@ -312,11 +391,22 @@ func (h *Host) DefineChart(def *model.ChartDef) *Chart {
 func (c *Chart) needsUpdate(def *model.ChartDef) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.def == nil || len(def.Dims) != len(c.dims) || def.Title != c.def.Title || def.UpdateEvery != c.def.UpdateEvery && def.UpdateEvery != 0 {
+	o := c.def
+	if o == nil || len(def.Dims) != len(c.dims) || def.Title != o.Title || def.UpdateEvery != o.UpdateEvery && def.UpdateEvery != 0 ||
+		def.Obsolete != o.Obsolete || def.Units != o.Units || def.Type != "" && def.Type != o.Type || def.Priority != 0 && def.Priority != o.Priority ||
+		def.Context != "" && def.Context != o.Context || def.Family != "" && def.Family != o.Family || def.Section != "" && def.Section != o.Section ||
+		len(def.Labels) != len(o.Labels) {
 		return true
 	}
+	for k, v := range def.Labels {
+		if ov, ok := o.Labels[k]; !ok || ov != v {
+			return true
+		}
+	}
 	for i := range def.Dims {
-		if def.Dims[i].ID != c.dims[i].Def.ID || (def.Dims[i].Name != "" && def.Dims[i].Name != c.dims[i].Def.Name) || def.Dims[i].Hidden != c.dims[i].Def.Hidden {
+		a, b := def.Dims[i], c.dims[i].Def
+		if a.ID != b.ID || (a.Name != "" && a.Name != b.Name) || a.Hidden != b.Hidden || a.Algorithm != "" && a.Algorithm != b.Algorithm ||
+			a.Multiplier != 0 && a.Multiplier != b.Multiplier || a.Divisor != 0 && a.Divisor != b.Divisor {
 			return true
 		}
 	}
@@ -364,8 +454,35 @@ func (c *Chart) LastValues() map[string]float64 {
 // Collect ingests raw collected values for this chart at time t, applying the
 // dimension algorithms. Used by local collectors.
 func (c *Chart) Collect(t int64, raw map[string]float64) {
+	c.CollectElapsed(t, 0, raw)
+}
+
+// counterDelta returns the increase of a counter from prev to v. A decrease is
+// either a wrap of a 32 or 64 bit counter (when the counter was close to its
+// limit) or a reset; a reset has no usable delta.
+func counterDelta(prev, v, max float64) (float64, bool) {
+	if v >= prev {
+		return v - prev, true
+	}
+	limit := 4294967296.0 // 2^32
+	if max > limit || prev > limit {
+		limit = 18446744073709551616.0 // 2^64
+	}
+	if d := limit - prev + v; d >= 0 && d < limit/10 {
+		return d, true
+	}
+	return 0, false
+}
+
+// CollectElapsed is Collect with the time elapsed since the previous
+// collection, in seconds, measured by the collector. elapsed <= 0 means the
+// engine derives it from the timestamps.
+func (c *Chart) CollectElapsed(t int64, elapsed float64, raw map[string]float64) {
 	c.mu.Lock()
 	dt := float64(t - c.prevT)
+	if elapsed > 0 {
+		dt = elapsed
+	}
 	first := c.prevT == 0
 	vals := make([]float64, len(c.dims))
 	// incremental deltas, used by incremental and percentage-of-incremental-row
@@ -373,20 +490,26 @@ func (c *Chart) Collect(t int64, raw map[string]float64) {
 	var absRowSum, incRowSum float64
 	for i, d := range c.dims {
 		v, ok := raw[d.Def.ID]
-		if !ok {
+		if !ok || math.IsNaN(v) {
+			ok = false
 			v = math.NaN()
 		}
 		deltas[i] = math.NaN()
 		switch d.Def.Algorithm {
 		case model.AlgIncremental, model.AlgPctOfIncRow:
-			if ok && d.hasPrev && !first && v >= d.prevRaw {
-				deltas[i] = v - d.prevRaw
-				if d.Def.Algorithm == model.AlgPctOfIncRow {
-					incRowSum += deltas[i]
+			if ok && d.hasPrev && !first {
+				if delta, good := counterDelta(d.prevRaw, v, d.maxRaw); good {
+					deltas[i] = delta
+					if d.Def.Algorithm == model.AlgPctOfIncRow {
+						incRowSum += delta
+					}
 				}
 			}
 			if ok {
 				d.prevRaw, d.hasPrev = v, true
+				if v > d.maxRaw {
+					d.maxRaw = v
+				}
 			} else {
 				d.hasPrev = false
 			}
@@ -427,6 +550,24 @@ func (c *Chart) Collect(t int64, raw map[string]float64) {
 	c.prevT = t
 	c.mu.Unlock()
 	c.ingest(t, vals, nil)
+}
+
+// SetVar sets a chart-scoped variable (usable in alert expressions).
+func (c *Chart) SetVar(name string, v float64) {
+	c.mu.Lock()
+	if c.vars == nil {
+		c.vars = map[string]float64{}
+	}
+	c.vars[name] = v
+	c.mu.Unlock()
+}
+
+// Var returns a chart-scoped variable.
+func (c *Chart) Var(name string) (float64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.vars[name]
+	return v, ok
 }
 
 // Ingest stores already-computed values (from a streaming child). anom may be nil.
@@ -495,8 +636,9 @@ func (h *Host) AnomalyCounts(now int64) (anom, total int) {
 // ---- metadata persistence ----
 
 type hostMeta struct {
-	Info   model.HostInfo    `json:"info"`
-	Charts []*model.ChartDef `json:"charts"`
+	Info    model.HostInfo    `json:"info"`
+	Virtual string            `json:"virtual,omitempty"`
+	Charts  []*model.ChartDef `json:"charts"`
 }
 
 func (e *Engine) loadMeta() {
@@ -510,7 +652,7 @@ func (e *Engine) loadMeta() {
 		if json.Unmarshal(b, &m) != nil || m.Info.GUID == "" {
 			continue
 		}
-		h := &Host{e: e, info: m.Info, charts: map[string]*Chart{}}
+		h := &Host{e: e, info: m.Info, charts: map[string]*Chart{}, virtual: m.Virtual}
 		e.hosts[m.Info.GUID] = h
 		for _, def := range m.Charts {
 			def.Normalize()
@@ -539,7 +681,7 @@ func (e *Engine) SaveMeta(force bool) {
 		if !dirty {
 			continue
 		}
-		m := hostMeta{Info: h.Info()}
+		m := hostMeta{Info: h.Info(), Virtual: h.Virtual()}
 		for _, c := range h.Charts() {
 			m.Charts = append(m.Charts, c.Def())
 		}
@@ -561,6 +703,7 @@ func (e *Engine) RunMetaSaver(stop <-chan struct{}) {
 			e.SaveMeta(false)
 			return
 		case <-tk.C:
+			e.CleanupObsolete(time.Now().Unix(), 3600)
 			e.SaveMeta(false)
 		}
 	}

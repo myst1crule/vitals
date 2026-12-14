@@ -41,6 +41,9 @@ type Table struct {
 	Desc    bool     `json:"desc"`
 	Updated int64    `json:"updated"`
 	Facets  []string `json:"facets,omitempty"` // columns suitable for filtering
+	// Selectors are parameters the function needs, with their choices.
+	Selectors []Selector `json:"selectors,omitempty"`
+	Source    string     `json:"source,omitempty"`
 }
 
 // Info describes an available function.
@@ -49,6 +52,10 @@ type Info struct {
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
 	Params      []string `json:"params,omitempty"`
+	Source      string   `json:"source,omitempty"`   // "built-in" or the plugin that offers it
+	Tags        string   `json:"tags,omitempty"`     // e.g. "top", "logs"
+	MinRole     string   `json:"min_role,omitempty"` // role needed to run it
+	Refresh     int      `json:"refresh,omitempty"`  // suggested auto-refresh, seconds
 }
 
 // List returns the functions available on this node.
@@ -67,6 +74,15 @@ func List() []Info {
 	}
 	out = append(out, Info{Name: "mount-points", Title: "Mount points", Description: "Mounted filesystems and their usage"})
 	return out
+}
+
+// IsBuiltin reports whether name is one of the built-in functions.
+func IsBuiltin(name string) bool {
+	switch name {
+	case "processes", "network-connections", "logs", "systemd-services", "mount-points":
+		return true
+	}
+	return false
 }
 
 // Run executes a function.

@@ -1,6 +1,6 @@
-// Settings: notification channels, users, API tokens, audit log, agent status, account.
+// Settings: notification channels, users, API tokens, audit log, plugins and collector jobs, agent status, account.
 
-import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill } from '../util.js';
+import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce } from '../util.js';
 import { S, can, VIEWER, MANAGER, ADMIN, nodeName } from '../state.js';
 
 const TABS = [
@@ -8,6 +8,7 @@ const TABS = [
   ['users', 'Users', ADMIN],
   ['tokens', 'API tokens', ADMIN],
   ['audit', 'Audit log', ADMIN],
+  ['plugins', 'Plugins', MANAGER],
   ['agent', 'Agent', 1],
   ['account', 'Account', VIEWER],
 ];
@@ -21,7 +22,7 @@ export default function settingsView(root, params) {
   const show = () => {
     tabs.replaceChildren(...avail.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', onclick: () => { location.hash = '#/settings/' + k; } }, l)));
     body.replaceChildren();
-    ({ notifications, users, tokens, audit, agent, account })[tab](body);
+    ({ notifications, users, tokens, audit, plugins, agent, account })[tab](body);
   };
   show();
   return { update(p) { const t = avail.find(x => x[0] === p[0]) ? p[0] : avail[0][0]; if (t !== tab) { tab = t; show(); } return true; } };
@@ -199,6 +200,123 @@ async function audit(el) {
     h('td', { class: 'wide mono', title: a.detail }, a.detail || '')))));
 }
 
+// ---------------- plugins ----------------
+
+const JOB_STATES = {
+  running: ['st-clear', 'running'], failed: ['st-critical', 'failed'], accepted: ['st-warning', 'starting'],
+  incomplete: ['st-warning', 'incomplete'], disabled: ['', 'disabled'], orphan: ['', 'plugin stopped'],
+};
+
+function jobPill(st) {
+  const [cls, label] = JOB_STATES[st] || ['', st || 'unknown'];
+  return h('span', { class: 'pill ' + cls }, label);
+}
+
+function pluginPill(p) {
+  const cls = { running: 'st-clear', restarting: 'st-warning', starting: 'st-warning' }[p.state] || '';
+  return h('span', { class: 'pill ' + cls, title: p.reason || '' }, p.state);
+}
+
+async function plugins(el) {
+  const admin = can(ADMIN);
+  const top = h('div', { class: 'card panel mb' });
+  const jobsBox = h('div', { class: 'card panel' });
+  el.append(top, jobsBox);
+  let data;
+  const filter = h('input', { type: 'search', placeholder: 'Filter jobs…', style: { width: '240px' } });
+  const stateSel = h('select', null, [['', 'any status'], ['running', 'running'], ['failed', 'failed'], ['accepted', 'starting'], ['disabled', 'disabled'], ['incomplete', 'incomplete']]
+    .map(([v, l]) => h('option', { value: v }, l)));
+  const tplChk = h('input', { type: 'checkbox' });
+  const jobsTable = h('div');
+
+  async function load() {
+    try { data = await api('plugins'); } catch (e) { top.replaceChildren(h('div', { class: 'empty' }, e.message)); return; }
+    drawPlugins();
+    drawJobs();
+  }
+
+  async function runCmd(id, cmd) {
+    try {
+      const r = await api('plugins/config?' + new URLSearchParams({ id, cmd }), { method: 'POST' });
+      const msg = r.body && typeof r.body === 'object' ? (r.body.error_message || r.body.errorMessage || r.body.message) : '';
+      if (r.status >= 300) toast(`${cmd} failed: ${msg || 'HTTP ' + r.status}`, true);
+      else toast(`${cmd}: ${msg || (r.status === 202 ? 'accepted, starting' : 'done')}`);
+      return r;
+    } catch (e) { toast(e.message, true); return null; }
+  }
+
+  function showLog(p) {
+    modal(`${p.name}.plugin · recent log`, h('div', null,
+      h('div', { class: 'kv mb' }, ['Path', h('code', null, p.path), 'Config directory', h('code', null, p.config_dir), 'Command', h('code', null, `${p.path} ${p.update_every}${p.command_options ? ' ' + p.command_options : ''}`),
+        'Functions', (p.functions || []).join(', ') || '–'].map((x, i) => h('div', { class: i % 2 ? 'v' : 'k' }, x))),
+      (p.log || []).length ? h('pre', { class: 'snippet', style: { maxHeight: '50vh', whiteSpace: 'pre-wrap' } }, p.log.join('\n')) : h('div', { class: 'muted' }, 'The plugin has not logged anything.')),
+      null, { wide: true });
+  }
+
+  function drawPlugins() {
+    const list = data.plugins || [];
+    const now = Date.now() / 1000;
+    const head = h('div', { class: 'row mb' }, h('h2', { style: { margin: 0 } }, 'External plugins'), h('span', { class: 'grow' }),
+      h('button', { class: 'btn sm', onclick: load }, icon('refresh'), 'Refresh'));
+    const intro = h('p', { class: 'muted', style: { marginTop: 0 } },
+      'Vitals runs collectors written for the Netdata plugin protocol (go.d, python.d, charts.d, ebpf and others) and any custom *.plugin program. ',
+      'They read their usual configuration files, for example go.d jobs in ', h('code', null, (list.find(p => p.netdata) || {}).config_dir ? (list.find(p => p.netdata).config_dir + '/go.d/') : '/etc/netdata/go.d/'), '.');
+    if (!data.enabled) { top.replaceChildren(head, h('div', { class: 'empty' }, 'External plugins are turned off in the configuration (plugins.enabled: false).')); return; }
+    if (!list.length) {
+      top.replaceChildren(head, intro, h('div', { class: 'empty' }, h('b', null, 'No plugins found'),
+        'Install Netdata’s plugins with packaging/netdata-plugins.sh, or put an executable *.plugin program into /etc/vitals/plugins.d.'));
+      return;
+    }
+    top.replaceChildren(head, intro, table(['Plugin', 'State', 'Charts', 'Jobs', 'Functions', 'Up', 'Every', ''], list.map(p => h('tr', null,
+      h('td', null, h('b', null, p.name), h('div', { class: 'faint mono', style: { fontSize: '11px' } }, p.path)),
+      h('td', null, pluginPill(p), p.state !== 'running' && p.reason ? h('div', { class: 'faint', style: { fontSize: '11.5px', maxWidth: '340px' } }, p.reason) : null),
+      h('td', { class: 'num' }, p.state === 'running' ? fmtNum(p.charts) + (p.virtual_nodes ? ` · ${p.virtual_nodes} node${p.virtual_nodes > 1 ? 's' : ''}` : '') : '–'),
+      h('td', { class: 'num' }, p.jobs ? h('span', null, `${p.jobs_running} of ${p.jobs} running`, p.jobs_failed ? h('span', { class: 'pill st-critical', style: { marginLeft: '6px' } }, p.jobs_failed + ' failed') : null) : '–'),
+      h('td', { class: 'num', title: (p.functions || []).join(', ') }, (p.functions || []).length || '–'),
+      h('td', null, p.state === 'running' && p.started ? fmtDuration(now - p.started) : '–'),
+      h('td', null, p.update_every + 's'),
+      h('td', { style: { whiteSpace: 'nowrap', textAlign: 'right' } },
+        h('button', { class: 'btn sm', onclick: () => showLog(p) }, 'Details'), ' ',
+        admin && p.enabled ? h('button', { class: 'btn sm', onclick: async () => {
+          try { await api(`plugins/${encodeURIComponent(p.name)}/restart`, { method: 'POST' }); toast(`Restarting ${p.name}`); setTimeout(load, 2500); } catch (e) { toast(e.message, true); }
+        } }, p.state === 'disabled' ? 'Start' : 'Restart') : null)))));
+  }
+
+  function drawJobs() {
+    const all = data.jobs || [];
+    const q = filter.value.trim().toLowerCase();
+    const rows = all.filter(j => (tplChk.checked || j.type !== 'template') && (!stateSel.value || j.status === stateSel.value) &&
+      (!q || (j.id + ' ' + j.source + ' ' + j.status).toLowerCase().includes(q)));
+    const short = id => id.split(':').slice(-1)[0];
+    const module = j => { const parts = j.id.split(':'); return j.type === 'template' ? parts[parts.length - 1] : parts[parts.length - 2] || j.plugin; };
+    jobsBox.replaceChildren(
+      h('div', { class: 'row mb' }, h('h2', { style: { margin: 0 } }, 'Collector jobs'), h('span', { class: 'faint' }, `${all.filter(j => j.type === 'job').length} jobs`),
+        h('span', { class: 'grow' }), filter, stateSel, h('label', { class: 'check' }, tplChk, 'Show modules')),
+      h('p', { class: 'muted', style: { marginTop: 0 } }, 'Jobs that plugins announce through dynamic configuration (go.d, ipmi, scripts.d and others). ',
+        'Every job is enabled when its plugin announces it, as Netdata does; disabling one here is remembered across restarts.'),
+      all.length ? (rows.length ? table(['Job', 'Module', 'Status', 'Source', ''], rows.map(j => h('tr', null,
+        h('td', null, h('b', null, j.type === 'template' ? module(j) + ' (module)' : short(j.id)), h('div', { class: 'faint mono', style: { fontSize: '11px' } }, j.id)),
+        h('td', null, module(j), h('div', { class: 'faint', style: { fontSize: '11.5px' } }, j.plugin + '.plugin')),
+        h('td', null, jobPill(j.enabled === false && j.status !== 'orphan' ? 'disabled' : j.status), j.message ? h('div', { class: 'faint', style: { fontSize: '11.5px', maxWidth: '300px' } }, j.message) : null),
+        h('td', { class: 'wide muted', title: j.source }, [j.source_type, j.source].filter(Boolean).join(' · ')),
+        h('td', { style: { whiteSpace: 'nowrap', textAlign: 'right' } }, admin && j.status !== 'orphan' ? [
+          (j.commands || []).includes('get') ? h('button', { class: 'btn sm', onclick: async () => {
+            const r = await runCmd(j.id, 'get');
+            if (r && r.status < 300) modal('Configuration · ' + j.id, h('pre', { class: 'snippet', style: { maxHeight: '60vh' } }, typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2)), null, { wide: true });
+          } }, 'Config') : null, ' ',
+          (j.commands || []).includes('restart') && j.enabled !== false ? h('button', { class: 'btn sm', onclick: async () => { await runCmd(j.id, 'restart'); setTimeout(load, 1500); } }, 'Restart') : null, ' ',
+          h('button', { class: 'btn sm', onclick: async () => { await runCmd(j.id, j.enabled === false ? 'enable' : 'disable'); setTimeout(load, 800); } }, j.enabled === false ? 'Enable' : 'Disable'),
+        ] : null)))) : h('div', { class: 'empty' }, 'No jobs match the filter.'))
+        : h('div', { class: 'empty' }, 'No plugin has announced configurable jobs.'));
+  }
+
+  filter.oninput = debounce(drawJobs, 150);
+  stateSel.onchange = drawJobs;
+  tplChk.onchange = drawJobs;
+  top.append(h('div', { class: 'empty' }, 'Loading…'));
+  load();
+}
+
 // ---------------- agent ----------------
 
 async function agent(el) {
@@ -231,8 +349,8 @@ async function agent(el) {
         h('td', null, h('b', null, c.name)), h('td', null, c.enabled ? h('span', { class: 'pill st-clear' }, 'running') : h('span', { class: 'pill' }, 'disabled')),
         h('td', null, c.update_every + 's'), h('td', { class: 'num' }, fmtNum(c.runs)), h('td', { class: 'num' }, fmtNum(c.failures)),
         h('td', { class: 'num' }, fmtNum(c.last_duration_ms, 1) + ' ms'), h('td', { class: 'wide muted', title: c.last_error }, c.last_error || '')))),
-      Object.keys(info.plugins || {}).length ? h('div', { class: 'mt' }, h('h3', null, 'External plugins'),
-        table(['Plugin', 'Status'], Object.entries(info.plugins).map(([k, v]) => h('tr', null, h('td', { class: 'mono' }, k), h('td', null, v))))) : null,
+      (info.plugins || []).length ? h('div', { class: 'mt muted' }, `External plugins: ${info.plugins.filter(p => p.state === 'running').length} running of ${info.plugins.length} found. `,
+        can(MANAGER) ? h('a', { href: '#/settings/plugins' }, 'Manage plugins') : null) : null,
       (info.exporters || []).length ? h('div', { class: 'mt' }, h('h3', null, 'Exporters'),
         table(['Name', 'Type', 'Destination', 'Samples sent', 'Last sent', 'Last error'], info.exporters.map(x => h('tr', null,
           h('td', null, x.name), h('td', null, x.type), h('td', { class: 'mono' }, x.destination), h('td', { class: 'num' }, fmtNum(x.samples_sent)),

@@ -4,6 +4,7 @@ package model
 import (
 	"math"
 	"strconv"
+	"strings"
 )
 
 // Dimension algorithms (same semantics as the classic external-plugin protocol).
@@ -39,6 +40,9 @@ type ChartDef struct {
 	Module      string            `json:"module,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Dims        []DimDef          `json:"dimensions"`
+	// Obsolete marks a chart its collector no longer updates: it keeps its
+	// history but is dropped from the node once its data is old.
+	Obsolete bool `json:"obsolete,omitempty"`
 }
 
 // Clone returns a deep copy.
@@ -185,4 +189,52 @@ func AppendFloat(b []byte, v float64) []byte {
 		return strconv.AppendInt(b, int64(v), 10)
 	}
 	return strconv.AppendFloat(b, v, 'g', 7, 64)
+}
+
+// pluginSections names the dashboard sections of well-known collector
+// context prefixes (the part of a context before the first dot).
+var pluginSections = map[string]string{
+	"app": "Applications", "user": "Users", "usergroup": "User Groups", "groups": "User Groups",
+	"mysql": "MySQL", "mariadb": "MariaDB", "postgres": "PostgreSQL", "pgbouncer": "PgBouncer", "redis": "Redis", "mongodb": "MongoDB",
+	"memcached": "Memcached", "couchdb": "CouchDB", "cassandra": "Cassandra", "clickhouse": "ClickHouse", "elasticsearch": "Elasticsearch",
+	"opensearch": "OpenSearch", "rethinkdb": "RethinkDB", "proxysql": "ProxySQL", "oracledb": "Oracle DB", "mssql": "SQL Server",
+	"nginx": "nginx", "nginxplus": "NGINX Plus", "nginxvts": "nginx VTS", "apache": "Apache", "httpd": "Apache", "lighttpd": "lighttpd",
+	"haproxy": "HAProxy", "traefik": "Traefik", "envoy": "Envoy", "squid": "Squid", "varnish": "Varnish", "tomcat": "Tomcat",
+	"phpfpm": "PHP-FPM", "uwsgi": "uWSGI", "gunicorn": "Gunicorn", "web_log": "Web Logs", "httpcheck": "HTTP Checks",
+	"portcheck": "Port Checks", "x509check": "TLS Certificates", "dns_query": "DNS Queries", "dnsquery": "DNS Queries", "ping": "Ping",
+	"filecheck": "File Checks", "whoisquery": "Domain Expiry", "docker": "Docker", "docker_engine": "Docker Engine", "dockerhub": "Docker Hub",
+	"podman": "Podman", "k8s_state": "Kubernetes State", "k8s_kubelet": "Kubelet", "k8s_kubeproxy": "Kube Proxy", "k8s": "Kubernetes",
+	"rabbitmq": "RabbitMQ", "kafka": "Kafka", "activemq": "ActiveMQ", "nats": "NATS", "pulsar": "Pulsar", "zookeeper": "ZooKeeper",
+	"consul": "Consul", "vault": "Vault", "etcd": "etcd", "coredns": "CoreDNS", "bind": "BIND", "unbound": "Unbound", "pihole": "Pi-hole",
+	"powerdns": "PowerDNS", "dnsmasq": "dnsmasq", "dnsmasq_dhcp": "dnsmasq DHCP", "chrony": "chrony", "ntpd": "ntpd",
+	"smartctl": "S.M.A.R.T.", "nvme": "NVMe", "nvidia_smi": "NVIDIA GPUs", "intelgpu": "Intel GPUs", "amdgpu": "AMD GPUs",
+	"ipmi": "IPMI", "ebpf": "eBPF", "systemd": "systemd Units", "systemdunits": "systemd Units", "logind": "systemd-logind",
+	"prometheus": "Prometheus", "snmp": "SNMP", "cups": "CUPS", "netfilter": "Netfilter", "nfacct": "Netfilter", "slabinfo": "Slab Info",
+	"perf": "Performance Counters", "ioping": "Disk Latency", "fail2ban": "Fail2ban", "openvpn": "OpenVPN", "wireguard": "WireGuard",
+	"zfspool": "ZFS Pools", "zfs": "ZFS", "btrfs": "Btrfs", "lvm": "LVM", "mdstat": "RAID", "megacli": "MegaRAID", "storcli": "StorCLI",
+	"ceph": "Ceph", "hdfs": "HDFS", "gearman": "Gearman", "beanstalk": "Beanstalk", "supervisord": "Supervisor", "monit": "Monit",
+	"upsd": "UPS", "apcupsd": "APC UPS", "nut": "UPS", "sensors": "Sensors", "w1sensor": "1-Wire Sensors", "boinc": "BOINC",
+	"freeradius": "FreeRADIUS", "openldap": "OpenLDAP", "samba": "Samba", "nfs": "NFS", "puppet": "Puppet", "jenkins": "Jenkins",
+	"go_expvar": "Go expvar", "spigotmc": "SpigotMC", "example": "Example", "netdata": "Netdata", "nvidia": "NVIDIA GPUs",
+	"windows": "Windows", "vsphere": "vSphere", "proxmox": "Proxmox", "libvirt": "libvirt", "xenstat": "Xen", "lxc": "LXC",
+}
+
+// SectionForContext names the dashboard section of a chart from its context,
+// for charts that come from external collectors.
+func SectionForContext(ctx string) string {
+	prefix := ctx
+	if i := strings.IndexByte(ctx, '.'); i > 0 {
+		prefix = ctx[:i]
+	}
+	if s := SectionFor(prefix + "."); s != prefix {
+		return s
+	}
+	if s, ok := pluginSections[prefix]; ok {
+		return s
+	}
+	if prefix == "" {
+		return "Other"
+	}
+	s := strings.ReplaceAll(prefix, "_", " ")
+	return strings.ToUpper(s[:1]) + s[1:]
 }

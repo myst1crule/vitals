@@ -25,6 +25,7 @@ import (
 	"vitals/internal/health"
 	"vitals/internal/ml"
 	"vitals/internal/notify"
+	"vitals/internal/plugind"
 	"vitals/internal/state"
 	"vitals/internal/storage"
 	"vitals/internal/stream"
@@ -170,7 +171,20 @@ func run(cfg *config.Config, cfgPath string) {
 	}
 	reloadAlerts()
 
-	router := stream.NewRouter(local.GUID, web.RunLocalFunction)
+	hostPrefix := ""
+	if pr := filepath.Clean(collectors.ProcRoot); pr != "/proc" && strings.HasSuffix(pr, "/proc") {
+		hostPrefix = filepath.Dir(pr)
+	}
+	_, port, _ := strings.Cut(cfg.Web.Listen, ":")
+	plugins := plugind.New(eng, local, plugind.Options{Config: cfg.Plugins, ExtraDirs: cfg.Collectors.PluginDirs, DataDir: cfg.DataDir,
+		HostPrefix: hostPrefix, Hostname: info.Hostname, ListenPort: port, Version: sysinfo.Version,
+		DisableApps: config.On(cfg.Collectors.Apps, true)})
+
+	router := stream.NewRouter(local.GUID, web.LocalFunctions(plugins, local.GUID()))
+	router.IsLocal = func(guid string) bool {
+		h := eng.Host(guid)
+		return h != nil && h.Virtual() != ""
+	}
 	receiver := stream.NewReceiver(eng, cfg.Stream.AcceptAPIKeys, router)
 	var sender *stream.Sender
 	if cfg.Stream.Destination != "" {
@@ -230,7 +244,6 @@ func run(cfg *config.Config, cfgPath string) {
 			}
 		}
 	}
-	plugins := collectors.NewPluginManager(local, c.PluginDirs, 1)
 	plugins.Start(ctx)
 
 	go mle.Run(stop)
@@ -278,6 +291,7 @@ func run(cfg *config.Config, cfgPath string) {
 	hs.Shutdown(sctx)
 	scancel()
 	runner.Wait()
+	plugins.Stop()
 	eng.SaveMeta(true)
 	store.Close()
 	log.Print("bye")

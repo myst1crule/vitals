@@ -26,7 +26,8 @@ export default function nodesView(root) {
       const alerts = [];
       if (n.alerts_critical) alerts.push(h('span', { class: 'pill st-critical' }, icon('crit', 'ico'), n.alerts_critical));
       if (n.alerts_warning) alerts.push(h('span', { class: 'pill st-warning' }, icon('warn', 'ico'), n.alerts_warning));
-      const status = n.local ? 'this agent' : n.online ? (n.via ? 'streaming via ' + n.via : 'streaming') : 'offline · last seen ' + fmtAgo(n.last_seen);
+      const status = n.local ? 'this agent' : n.virtual ? (n.online ? 'virtual node · collected by ' + n.virtual + '.plugin' : 'virtual node · no data since ' + fmtAgo(n.last_seen))
+        : n.online ? (n.via ? 'streaming via ' + n.via : 'streaming') : 'offline · last seen ' + fmtAgo(n.last_seen);
       const actions = [];
       if (!n.local && !n.online && can(ADMIN)) {
         actions.push(h('button', { class: 'btn sm ghost danger', title: 'Remove node', onclick: async e => {
@@ -45,7 +46,7 @@ export default function nodesView(root) {
           h('div', { class: 'kpi' }, h('div', { class: 'k' }, 'Load 1m'), els.load)),
         els.spark,
         h('div', { class: 'faint row', style: { fontSize: '11.5px', marginTop: '8px' } },
-          h('span', null, status), h('span', { class: 'grow' }), h('span', null, n.charts + ' charts · v' + (n.agent_version || '?'))));
+          h('span', null, status), h('span', { class: 'grow' }), h('span', null, n.charts + (n.charts === 1 ? ' chart' : ' charts') + (n.virtual ? '' : ' · v' + (n.agent_version || '?')))));
       if (!n.online) card.style.opacity = 0.7;
       grid.append(card);
       cards.set(n.guid, { n, els });

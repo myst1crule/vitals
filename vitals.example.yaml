@@ -57,8 +57,7 @@ collectors:
   # proc_root: /host/proc
   # sys_root: /host/sys
 
-  # External plugins: any executable named *.plugin speaking the text protocol
-  # (CHART/DIMENSION/BEGIN/SET/END). Netdata-compatible plugins work as-is.
+  # Directories searched for external plugins (*.plugin); see "plugins" below.
   plugin_dirs: [/etc/vitals/plugins.d, /usr/libexec/vitals/plugins.d]
 
   # Extra application groups for the apps charts (checked before the built-ins).
@@ -106,6 +105,36 @@ collectors:
   #  - name: resolver
   #    server: 1.1.1.1:53
   #    domains: [example.com, example.org]
+
+# External plugins: Netdata's collectors (go.d, python.d, charts.d, ebpf,
+# systemd-journal, network-viewer...) and any program that speaks Netdata's
+# plugins.d protocol on stdout. Their charts, alert variables, functions,
+# virtual nodes and collector jobs show up in Vitals.
+# Plugins are looked for in collectors.plugin_dirs, the directories below and,
+# with autodetect_netdata, wherever Netdata is installed (distribution packages,
+# /opt/netdata, /usr/local, /opt/vitals/netdata from packaging/netdata-plugins.sh).
+# Collector configuration stays where Netdata keeps it (e.g. /etc/netdata/go.d/).
+plugins:
+  enabled: true
+  run_new: true               # start every plugin found unless disabled below
+  update_every: 1             # seconds, unless a plugin has its own
+  autodetect_netdata: true
+  read_netdata_conf: true     # honour [plugins] and [plugin:NAME] in netdata.conf
+  directories: []
+  log_level: info             # passed to plugins as NETDATA_LOG_LEVEL
+  # Override where plugins find Netdata's configuration (normally derived from
+  # where the plugin is installed):
+  # netdata_user_config_dir: /etc/netdata
+  # netdata_stock_config_dir: /usr/lib/netdata/conf.d
+  # netdata_stock_data_dir: /usr/share/netdata
+  plugin: {}
+  #  go.d:
+  #    update_every: 5
+  #    command_options: "-m nginx,mysql"   # extra arguments after the frequency
+  #  python.d:
+  #    enabled: false
+  #  apps:                     # off when collectors.apps is on (same charts)
+  #    enabled: true
 
 health:
   enabled: true

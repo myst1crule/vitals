@@ -595,6 +595,13 @@ func (h *Engine) resolver(in *Instance, this float64, now int64) Resolver {
 		if v, ok := dimsByName[name]; ok {
 			return v, true
 		}
+		// variables set by collectors (VARIABLE in the plugin protocol)
+		if v, ok := in.chart.Var(name); ok {
+			return v, true
+		}
+		if v, ok := in.host.Var(name); ok {
+			return v, true
+		}
 		// another alert on this chart, or on the host
 		h.mu.RLock()
 		other := h.inst[in.host.GUID()+"|"+in.chart.Def().ID+"|"+name]
