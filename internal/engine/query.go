@@ -2,13 +2,13 @@ package engine
 
 import (
 	"math"
-	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"vitals/internal/model"
+	"vitals/internal/pattern"
 	"vitals/internal/storage"
 )
 
@@ -383,7 +383,7 @@ func (e *Engine) Composite(req CompositeRequest) *DataResponse {
 
 func matchAny(globs []string, s string) bool {
 	for _, g := range globs {
-		if ok, _ := path.Match(g, s); ok || g == s {
+		if g == s || pattern.Match(g, s) {
 			return true
 		}
 	}
@@ -392,24 +392,66 @@ func matchAny(globs []string, s string) bool {
 
 // LookupOptions configures an alert lookup.
 type LookupOptions struct {
-	Method     string // average|min|max|sum|incremental-sum
-	After      int64  // seconds, negative relative to before
-	Before     int64
-	Dims       []string // empty = all
+	// Method reduces each dimension's points over the window: average, median,
+	// min, max, sum, incremental-sum, stddev, cv, percentile, trimmed-mean,
+	// extremes, ses, des or countif.
+	Method string
+	Param  float64 // percentile/trimmed-mean percentage, ses/des alpha
+	After  int64   // seconds, negative relative to before
+	Before int64
+	// Dims selects dimensions by simple pattern (empty = all). Unless one of
+	// MatchIDs/MatchNames is set, a pattern may match either the id or the name.
+	Dims       []string
+	MatchIDs   bool
+	MatchNames bool
 	Percentage bool
 	Absolute   bool
 	Unaligned  bool
+	AnomalyBit bool // reduce the anomaly rate (0-100) instead of the values
+	// CountIf is the comparison for the countif method (">", ">=", "<", "<=",
+	// "==", "!="); the result is the percentage of points that satisfy it.
+	CountIf      string
+	CountIfValue float64
+	Null2Zero    bool // treat gaps as zeros
+}
+
+// LookupResult carries the resolved window together with the value.
+type LookupResult struct {
+	Value         float64
+	After, Before int64
+}
+
+// Selects reports whether the options select dimension d.
+func (o *LookupOptions) Selects(d *Dim) bool {
+	if len(o.Dims) == 0 {
+		return true
+	}
+	for _, p := range o.Dims {
+		if (!o.MatchNames && (p == d.Def.ID || pattern.Match(p, d.Def.ID))) ||
+			(!o.MatchIDs && (p == d.Def.Name || pattern.Match(p, d.Def.Name))) {
+			return true
+		}
+	}
+	return false
 }
 
 // Lookup reduces a chart's data over a time window to one value (for alerts).
 func (c *Chart) Lookup(o LookupOptions) (float64, bool) {
+	r, ok := c.LookupWindow(o)
+	return r.Value, ok
+}
+
+// LookupWindow is Lookup that also reports the window it read. The selected
+// dimensions' reductions are summed.
+func (c *Chart) LookupWindow(o LookupOptions) (LookupResult, bool) {
+	res := LookupResult{Value: math.NaN()}
 	dims := c.Dims()
 	if len(dims) == 0 {
-		return math.NaN(), false
+		return res, false
 	}
 	latest := c.LastT()
 	if latest == 0 {
-		return math.NaN(), false
+		return res, false
 	}
 	before := latest + o.Before
 	after := before + o.After
@@ -418,10 +460,20 @@ func (c *Chart) Lookup(o LookupOptions) (float64, bool) {
 	}
 	st := c.host.e.Store
 	every := int64(c.Def().UpdateEvery)
-	if !o.Unaligned && o.After <= -60 {
-		before = before - before%every
+	if every <= 0 {
+		every = 1
 	}
-	g := storage.Grid{First: before, Step: before - after, N: 1}
+	if !o.Unaligned && o.After < 0 {
+		// aligned lookups read the last whole window of their own duration,
+		// so repeated evaluations within it see the same value
+		dur := -o.After
+		if dur%every != 0 {
+			dur += every - dur%every
+		}
+		before -= before % dur
+		after = before - dur
+	}
+	res.After, res.Before = after, before
 	tier := st.ChooseTier(dims[0].Key, after, before, 1)
 	if (before - after) <= 3600*6 {
 		tier = 0
@@ -430,33 +482,10 @@ func (c *Chart) Lookup(o LookupOptions) (float64, bool) {
 	if method == "" {
 		method = "average"
 	}
-	group := method
-	if method == "incremental-sum" {
-		group = "sum"
-	}
-	want := map[string]bool{}
-	for _, d := range o.Dims {
-		want[d] = true
-	}
 	var sel, all float64
 	found := false
 	for _, d := range dims {
-		r := st.Query(d.Key, tier, g, group)
-		v := r.Values[0]
-		if method == "incremental-sum" {
-			// difference between last and first value in the window
-			raw, _ := st.Raw(d.Key, after, before)
-			first, last := math.NaN(), math.NaN()
-			for _, x := range raw {
-				if !math.IsNaN(x) {
-					if math.IsNaN(first) {
-						first = x
-					}
-					last = x
-				}
-			}
-			v = last - first
-		}
+		v := reduceDim(st, d.Key, tier, after, before, method, &o)
 		if math.IsNaN(v) {
 			continue
 		}
@@ -464,21 +493,241 @@ func (c *Chart) Lookup(o LookupOptions) (float64, bool) {
 			v = math.Abs(v)
 		}
 		all += v
-		if len(want) == 0 || want[d.Def.ID] || want[d.Def.Name] || matchAny(o.Dims, d.Def.Name) {
+		if o.Selects(d) {
 			sel += v
 			found = true
 		}
 	}
 	if !found {
-		return math.NaN(), false
+		return res, false
 	}
 	if o.Percentage {
 		if all == 0 {
-			return 0, true
+			res.Value = 0
+		} else {
+			res.Value = sel * 100 / all
 		}
-		return sel * 100 / all, true
+		return res, true
 	}
-	return sel, true
+	res.Value = sel
+	return res, true
+}
+
+// reduceDim reduces one series over (after, before].
+func reduceDim(st *storage.Store, key string, tier int, after, before int64, method string, o *LookupOptions) float64 {
+	g := storage.Grid{First: before, Step: before - after, N: 1}
+	if o.AnomalyBit {
+		// the anomaly bit is 0 or 100 per point: its average is the anomaly rate
+		r := st.Query(key, tier, g, "average")
+		rate := r.Anomaly[0]
+		if math.IsNaN(rate) {
+			return rate
+		}
+		switch method {
+		case "max":
+			if rate > 0 {
+				return 100
+			}
+			return 0
+		case "min":
+			if rate >= 100 {
+				return 100
+			}
+			return 0
+		}
+		return rate
+	}
+	switch method {
+	case "average", "min", "max", "sum":
+		if !o.Null2Zero {
+			return st.Query(key, tier, g, method).Values[0]
+		}
+	}
+	pts := windowPoints(st, key, tier, after, before)
+	if o.Null2Zero {
+		for i, x := range pts {
+			if math.IsNaN(x) {
+				pts[i] = 0
+			}
+		}
+	}
+	return Reduce(pts, method, o.Param, o.CountIf, o.CountIfValue)
+}
+
+// windowPoints returns the points of key in (after, before]: tier 0 at its
+// own resolution, or up to 1000 buckets of a higher tier for long windows.
+func windowPoints(st *storage.Store, key string, tier int, after, before int64) []float64 {
+	if tier == 0 {
+		v, _ := st.Raw(key, after, before)
+		return v
+	}
+	_, _, every := st.Bounds(key, tier)
+	if every <= 0 {
+		every = st.TierEvery(tier)
+	}
+	g := storage.MakeGrid(after, before, 1000, every)
+	return st.Query(key, tier, g, "average").Values
+}
+
+// Reduce applies a lookup method to points (gaps are NaN and skipped).
+func Reduce(pts []float64, method string, param float64, cmp string, cmpValue float64) float64 {
+	var xs []float64
+	for _, x := range pts {
+		if !math.IsNaN(x) {
+			xs = append(xs, x)
+		}
+	}
+	if method == "incremental-sum" {
+		if len(xs) == 0 {
+			return math.NaN()
+		}
+		return xs[len(xs)-1] - xs[0]
+	}
+	if len(xs) == 0 {
+		return math.NaN()
+	}
+	sum := func(v []float64) float64 {
+		s := 0.0
+		for _, x := range v {
+			s += x
+		}
+		return s
+	}
+	switch method {
+	case "min":
+		m := xs[0]
+		for _, x := range xs {
+			m = math.Min(m, x)
+		}
+		return m
+	case "max":
+		m := xs[0]
+		for _, x := range xs {
+			m = math.Max(m, x)
+		}
+		return m
+	case "extremes": // the value furthest from zero
+		m := xs[0]
+		for _, x := range xs {
+			if math.Abs(x) > math.Abs(m) {
+				m = x
+			}
+		}
+		return m
+	case "sum":
+		return sum(xs)
+	case "median":
+		return percentile(xs, 50)
+	case "percentile":
+		if param <= 0 {
+			param = 95
+		}
+		return percentile(xs, param)
+	case "trimmed-mean":
+		if param <= 0 {
+			param = 5
+		}
+		s := append([]float64(nil), xs...)
+		sort.Float64s(s)
+		cut := int(float64(len(s)) * param / 100)
+		if 2*cut >= len(s) {
+			return percentile(xs, 50)
+		}
+		s = s[cut : len(s)-cut]
+		return sum(s) / float64(len(s))
+	case "stddev", "cv":
+		mean := sum(xs) / float64(len(xs))
+		if len(xs) < 2 {
+			if method == "cv" {
+				return math.NaN()
+			}
+			return 0
+		}
+		var ss float64
+		for _, x := range xs {
+			ss += (x - mean) * (x - mean)
+		}
+		sd := math.Sqrt(ss / float64(len(xs)-1))
+		if method == "cv" {
+			if mean == 0 {
+				return math.NaN()
+			}
+			return 100 * sd / math.Abs(mean)
+		}
+		return sd
+	case "ses", "ema": // single exponential smoothing
+		a := param
+		if a <= 0 || a > 1 {
+			a = 2.0 / (float64(len(xs)) + 1)
+		}
+		l := xs[0]
+		for _, x := range xs[1:] {
+			l = a*x + (1-a)*l
+		}
+		return l
+	case "des": // double exponential smoothing (Holt), the level at the end
+		a := param
+		if a <= 0 || a > 1 {
+			a = 2.0 / (float64(len(xs)) + 1)
+		}
+		b := a
+		l, t := xs[0], 0.0
+		if len(xs) > 1 {
+			t = xs[1] - xs[0]
+		}
+		for _, x := range xs[1:] {
+			pl := l
+			l = a*x + (1-a)*(l+t)
+			t = b*(l-pl) + (1-b)*t
+		}
+		return l + t
+	case "countif":
+		n := 0
+		for _, x := range xs {
+			if compare(x, cmp, cmpValue) {
+				n++
+			}
+		}
+		return float64(n) * 100 / float64(len(xs))
+	}
+	return sum(xs) / float64(len(xs))
+}
+
+func compare(x float64, op string, v float64) bool {
+	switch op {
+	case ">":
+		return x > v
+	case ">=":
+		return x >= v
+	case "<":
+		return x < v
+	case "<=":
+		return x <= v
+	case "==", "=", "":
+		if op == "" {
+			return x != 0
+		}
+		return x == v
+	case "!=", "<>":
+		return x != v
+	}
+	return false
+}
+
+func percentile(xs []float64, p float64) float64 {
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	if len(s) == 1 {
+		return s[0]
+	}
+	pos := p / 100 * float64(len(s)-1)
+	lo := int(math.Floor(pos))
+	hi := int(math.Ceil(pos))
+	if hi >= len(s) {
+		hi = len(s) - 1
+	}
+	f := pos - float64(lo)
+	return s[lo]*(1-f) + s[hi]*f
 }
 
 // ---- metric correlations & anomaly advisor ----

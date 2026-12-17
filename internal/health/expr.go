@@ -107,9 +107,9 @@ func (n binNode) eval(r Resolver) (float64, error) {
 	case ">=":
 		return b2f(l >= rv), nil
 	case "==":
-		return b2f(l == rv), nil
+		return b2f(equal(l, rv)), nil
 	case "!=":
-		return b2f(l != rv), nil
+		return b2f(!equal(l, rv)), nil
 	case "&&":
 		return b2f(rv != 0 && !math.IsNaN(rv)), nil
 	case "||":
@@ -117,6 +117,16 @@ func (n binNode) eval(r Resolver) (float64, error) {
 	}
 	return math.NaN(), fmt.Errorf("bad operator %s", n.op)
 }
+
+// equal compares like Netdata: nan equals nan and inf equals inf, so
+// "$this == nan" works.
+func equal(a, b float64) bool {
+	if math.IsNaN(a) || math.IsNaN(b) {
+		return math.IsNaN(a) && math.IsNaN(b)
+	}
+	return a == b
+}
+
 func (n ternNode) eval(r Resolver) (float64, error) {
 	c, err := n.c.eval(r)
 	if err != nil {

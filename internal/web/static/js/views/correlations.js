@@ -1,8 +1,9 @@
 // Metric correlations: find the metrics that changed most in a highlighted interval vs. a baseline before it.
 
 import { h, api, fmtNum, fmtTime, fmtSpan, icon, toast } from '../util.js';
-import { S, on, scopeHosts, absTime, setHighlight, nodeName } from '../state.js';
+import { S, on, scopeHosts, absTime, setHighlight, nodeName, can, VIEWER } from '../state.js';
 import { VChart } from '../chart.js';
+import { askButton } from './ai.js';
 
 export default function correlationsView(root) {
   let method = 'ks2', source = 'values';
@@ -85,7 +86,11 @@ export default function correlationsView(root) {
     const more = h('div', { class: 'row mt', style: { justifyContent: 'center' } });
     results.replaceChildren(
       h('div', { class: 'row mb' }, h('h2', { style: { margin: 0, fontSize: '15px' } }, `${list.length} charts changed`),
-        h('span', { class: 'faint' }, `${(r.results || []).length} of ${r.total} metrics ranked in ${r.duration_ms} ms`)),
+        h('span', { class: 'faint' }, `${(r.results || []).length} of ${r.total} metrics ranked in ${r.duration_ms} ms`), h('span', { class: 'grow' }),
+        can(VIEWER) ? askButton(() => ({
+          message: 'Something changed in this time window. Find which metrics changed together compared with the period before, explain the most likely cause and what to do.\n\nThe top changes found: ' +
+            list.slice(0, 8).map(g => g.chart + (S.nodes.length > 1 ? ' on ' + nodeName(g.host) : '')).join(', '),
+          node: S.scope !== 'all' ? S.scope : undefined, after: hl.after, before: hl.before })) : null),
       grid, more);
     let shown = 0;
     const page = () => {

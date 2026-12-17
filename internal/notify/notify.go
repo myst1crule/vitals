@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -533,7 +534,7 @@ func (d *Dispatcher) Send(c Channel, ev health.Event) error {
 		}
 		return nil
 	case "email":
-		return d.email(c, ev, txt)
+		return d.email(c, title(ev), time.Unix(ev.When, 0), txt)
 	case "exec":
 		if c.Source != "config" {
 			return fmt.Errorf("exec channels can only be defined in the config file")
@@ -571,7 +572,7 @@ func trunc(s string, n int) string {
 	return s[:n-1] + "…"
 }
 
-func (d *Dispatcher) email(c Channel, ev health.Event, txt string) error {
+func (d *Dispatcher) email(c Channel, subject string, when time.Time, txt string) error {
 	s := c.Settings
 	if err := req(c, "host", "from", "to"); err != nil {
 		return err
@@ -587,8 +588,8 @@ func (d *Dispatcher) email(c Channel, ev health.Event, txt string) error {
 			to = append(to, t)
 		}
 	}
-	msg := "From: " + s["from"] + "\r\nTo: " + strings.Join(to, ", ") + "\r\nSubject: " + title(ev) +
-		"\r\nDate: " + time.Unix(ev.When, 0).Format(time.RFC1123Z) + "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + strings.ReplaceAll(txt, "\n", "\r\n") + "\r\n"
+	msg := "From: " + s["from"] + "\r\nTo: " + strings.Join(to, ", ") + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", subject) +
+		"\r\nDate: " + when.Format(time.RFC1123Z) + "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + strings.ReplaceAll(txt, "\n", "\r\n") + "\r\n"
 	var auth smtp.Auth
 	if s["username"] != "" {
 		auth = smtp.PlainAuth("", s["username"], s["password"], s["host"])

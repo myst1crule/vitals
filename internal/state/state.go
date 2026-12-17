@@ -66,6 +66,8 @@ type data struct {
 	Dashboards []Dashboard      `json:"dashboards"`
 	Users      []User           `json:"users"`
 	Tokens     []Token          `json:"tokens"`
+	// Extra holds settings other packages own (e.g. "ai", "ai_reports").
+	Extra map[string]json.RawMessage `json:"extra,omitempty"`
 }
 
 // Store is the persistent state.
@@ -138,6 +140,34 @@ func (s *Store) alertsChanged() {
 	for _, fn := range s.onAlert {
 		go fn()
 	}
+}
+
+// ---- settings owned by other packages ----
+
+// Extra returns the stored value of key (nil when unset).
+func (s *Store) Extra(key string) json.RawMessage {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append(json.RawMessage(nil), s.d.Extra[key]...)
+}
+
+// PutExtra stores v (JSON-encoded) under key; nil deletes it.
+func (s *Store) PutExtra(key string, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v == nil {
+		delete(s.d.Extra, key)
+		return s.save()
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if s.d.Extra == nil {
+		s.d.Extra = map[string]json.RawMessage{}
+	}
+	s.d.Extra[key] = b
+	return s.save()
 }
 
 // ---- channels ----
@@ -234,7 +264,7 @@ func (s *Store) PutAlert(d *health.Def) error {
 	d.Source = "custom"
 	replaced := false
 	for i := range s.d.Alerts {
-		if s.d.Alerts[i].Name == d.Name {
+		if s.d.Alerts[i].Key() == d.Key() {
 			s.d.Alerts[i] = d
 			replaced = true
 		}

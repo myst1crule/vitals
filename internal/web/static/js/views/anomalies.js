@@ -1,8 +1,9 @@
 // Anomalies: node-level anomaly rates plus the anomaly advisor (metrics ranked by anomaly rate).
 
 import { h, api, fmtNum, fmtTime, fmtSpan, debounce, icon } from '../util.js';
-import { S, on, scopeHosts, absTime, nodeName, setHighlight } from '../state.js';
+import { S, on, scopeHosts, absTime, nodeName, setHighlight, can, VIEWER } from '../state.js';
 import { VChart } from '../chart.js';
+import { askButton } from './ai.js';
 
 export default function anomaliesView(root) {
   const ml = S.info.ml || {};
@@ -26,6 +27,11 @@ export default function anomaliesView(root) {
   const status = h('span', { class: 'faint' });
   advisor.append(
     h('div', { class: 'row mb' }, h('h2', { style: { margin: 0 } }, 'Anomaly advisor'), h('span', { class: 'grow' }), status,
+      can(VIEWER) ? askButton(() => {
+        const win = S.highlight || absTime();
+        return { message: 'Explain the anomalies in this time window: which metrics and nodes were affected, how they relate, the likely cause, and whether I need to act.',
+          node: S.scope !== 'all' ? S.scope : undefined, after: win.after, before: win.before };
+      }, 'Explain with AI') : null,
       h('button', { class: 'btn sm', onclick: () => run() }, icon('refresh'), 'Re-run')),
     h('p', { class: 'muted', style: { marginTop: 0 } }, 'Metrics ranked by how much of the window their model flagged as anomalous. Shift+drag on any chart to analyze just that interval. Click a row to see its chart.'),
     results);

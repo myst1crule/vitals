@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"vitals/internal/ai"
 	"vitals/internal/auth"
 	"vitals/internal/collectors"
 	"vitals/internal/config"
@@ -40,12 +41,16 @@ func main() {
 	listen := flag.String("listen", "", "override listen address (e.g. :19990)")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: vitals [flags] [command]\n\nCommands:\n  run                      start the agent (default)\n  reset-password <user>    set a dashboard user's password (reads it from stdin)\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage: vitals [flags] [command]\n\nCommands:\n  run                      start the agent (default)\n  reset-password <user>    set a dashboard user's password (reads it from stdin)\n  mcp [-url URL]           bridge MCP over stdio to an agent (for MCP clients without HTTP support)\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	if *version {
 		fmt.Println("vitals", sysinfo.Version)
+		return
+	}
+	if flag.Arg(0) == "mcp" {
+		mcpBridge(flag.Args()[1:])
 		return
 	}
 	if *cfgPath == "" {
@@ -155,11 +160,35 @@ func run(cfg *config.Config, cfgPath string) {
 	var srv *web.Server
 	disp := notify.New(func() []notify.Channel { return srv.AllChannels() }, cfg.Web.PublicURL)
 	hl := health.New(eng, filepath.Join(cfg.DataDir, "health"), disp, st.Silences)
+	ndReported := false
 	reloadAlerts := func() {
-		var defs []*health.Def
-		if config.On(cfg.Health.StockAlerts, true) {
-			defs = append(defs, health.StockDefs()...)
+		var defs, ndDefs []*health.Def
+		if mode := strings.ToLower(cfg.Health.NetdataAlerts); mode != "no" && mode != "false" && mode != "off" {
+			nh := health.NetdataHealth{StockDir: cfg.Health.NetdataStockDir, UserDir: cfg.Health.NetdataUserDir}
+			if nh.StockDir == "" && nh.UserDir == "" {
+				if user, stock := plugind.NetdataConfigDirs(&cfg.Plugins, cfg.Collectors.PluginDirs); stock != "" {
+					nh = health.NetdataHealth{StockDir: filepath.Join(stock, "health.d"), UserDir: filepath.Join(user, "health.d"), Conf: filepath.Join(user, "netdata.conf")}
+				}
+			}
+			if nh.StockDir != "" || nh.UserDir != "" {
+				var errs []error
+				ndDefs, errs = nh.Load()
+				if !ndReported {
+					log.Printf("health: %d Netdata alert definitions from %s %s", len(ndDefs), nh.StockDir, nh.UserDir)
+					for _, err := range errs {
+						log.Printf("health: %v", err)
+					}
+					ndReported = true
+				}
+			} else if mode == "yes" || mode == "true" || mode == "on" {
+				log.Printf("health: netdata_alerts is on but no Netdata installation was found; set netdata_stock_dir")
+			}
 		}
+		if config.On(cfg.Health.StockAlerts, true) {
+			// Netdata's alerts replace Vitals' own for the charts they cover
+			defs = append(defs, health.WithoutCovered(health.StockDefs(), ndDefs)...)
+		}
+		defs = append(defs, ndDefs...)
 		fileDefs, err := config.LoadAlertDirs(cfg.Health.Dirs)
 		if err != nil {
 			log.Printf("health: %v", err)
@@ -267,6 +296,23 @@ func run(cfg *config.Config, cfgPath string) {
 
 	srv = &web.Server{E: eng, Health: hl, Notify: disp, State: st, Auth: au, Router: router, Receiver: receiver, Sender: sender,
 		Runner: runner, Plugins: plugins, Exporters: exporters, Cfg: cfg, CfgChannels: cfg.Notifications.Channels, ReloadAlerts: reloadAlerts, Started: time.Now()}
+
+	// AI assistant, scheduled reports and the MCP server
+	tools := ai.NewToolbox(eng, hl)
+	srv.AI = ai.New(tools, ai.NewStore(filepath.Join(cfg.DataDir, "ai")), web.EffectiveAISettings(cfg, st))
+	loadRuns, saveRuns := web.ReportRuns(st)
+	srv.Reports = &ai.Scheduler{A: srv.AI, Schedules: func() []ai.Schedule { return web.ReportSchedules(cfg, st) },
+		Deliver: srv.DeliverReport, LoadRuns: loadRuns, SaveRuns: saveRuns,
+		Caller: srv.ReportCaller()}
+	go srv.Reports.Loop(ctx)
+	if config.On(cfg.AI.MCP.Enabled, true) {
+		srv.MCP = &ai.MCPServer{Tools: tools, Version: sysinfo.Version, Audit: srv.AuditMCP}
+	}
+	if ok, why := srv.AI.Ready(); ok {
+		log.Printf("ai: assistant ready (%s, %s)", srv.AI.Settings().Provider, srv.AI.Settings().Model)
+	} else {
+		log.Printf("ai: %s", why)
+	}
 	hs := &http.Server{Addr: cfg.Web.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	go func() {
 		log.Printf("dashboard listening on %s", cfg.Web.Listen)

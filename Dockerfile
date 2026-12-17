@@ -6,7 +6,7 @@
 #     -v vitals-data:/var/lib/vitals \
 #     -e VITALS_HOSTNAME="$(hostname)" vitals
 # Children can stream to a parent with VITALS_STREAM_DESTINATION and VITALS_STREAM_API_KEY.
-FROM golang:1.24-alpine AS build
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

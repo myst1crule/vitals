@@ -1,8 +1,9 @@
 // Alerts: raised alerts, all instances, transition log, definitions editor and silencing rules.
 
 import { h, api, qs, icon, fmtNum, fmtDuration, fmtTime, fmtAgo, statusPill, modal, toast, confirmDialog, debounce, localInput } from '../util.js';
-import { S, on, emit, can, MANAGER, scopeHosts } from '../state.js';
+import { S, on, emit, can, VIEWER, MANAGER, scopeHosts } from '../state.js';
 import { VChart } from '../chart.js';
+import { askButton } from './ai.js';
 
 const TABS = [['active', 'Raised'], ['all', 'All instances'], ['log', 'Log'], ['config', 'Configuration'], ['silences', 'Silencing rules']];
 const STATUS_ORDER = { CRITICAL: 0, WARNING: 1, CLEAR: 2, UNDEFINED: 3, UNINITIALIZED: 4, REMOVED: 5 };
@@ -82,10 +83,17 @@ export default function alertsView(root, params) {
       ['Evaluated', 'every ' + fmtDuration(a.every) + ', last ' + fmtAgo(a.last_updated)],
       ['Lookup', a.lookup ? h('code', null, a.lookup) : '–'], ['Calc', a.calc ? h('code', null, a.calc) : '–'],
       ['Warning when', a.warn ? h('code', null, a.warn) : '–'], ['Critical when', a.crit ? h('code', null, a.crit) : '–'],
-      ['Class / type', [a.class, a.type, a.component].filter(Boolean).join(' · ') || '–'], ['Source', a.source || '–'], ['Silenced', a.silenced ? 'yes' : 'no']];
+      ['Class / type', [a.class, a.type, a.component].filter(Boolean).join(' · ') || '–'], ['Source', sourceLabel(a.source)], ['Silenced', a.silenced ? 'yes' : 'no']];
     if (a.error) kv.push(['Error', a.error]);
     const el = h('div', { class: 'drawer' },
       h('div', { class: 'row mb' }, h('h2', { style: { margin: 0, fontSize: '16px' } }, a.name), h('span', { class: 'grow' }),
+        can(VIEWER) ? askButton(() => {
+          closeDrawer();
+          const since = a.last_status_change || Math.floor(Date.now() / 1000) - 3600;
+          return { message: a.status === 'CLEAR' ? `Explain the alert ${a.name} on ${a.hostname}: what does it watch, and what happened recently?`
+            : `Why is the alert ${a.name} ${a.status} on ${a.hostname}? Find the root cause and tell me what to do.`,
+            alert: a.id, alertName: a.name, node: a.host, after: since - 1800, before: 0 };
+        }, 'Ask AI', 'btn sm primary') : null,
         can(MANAGER) ? h('button', { class: 'btn sm', onclick: () => silenceForm({ name: 'Silence ' + a.name + ' on ' + a.hostname, alerts: a.name, hosts: a.hostname, enabled: true }) }, icon('bell_off'), 'Silence') : null,
         can(MANAGER) ? h('button', { class: 'btn sm', onclick: () => editByName(a.name) }, icon('edit'), 'Edit definition') : null,
         h('button', { class: 'btn sm icon ghost', onclick: closeDrawer }, icon('x'))),
@@ -118,7 +126,8 @@ export default function alertsView(root, params) {
           h('td', { class: 'nowrap' }, statusPill(e.old_status), ' → ', statusPill(e.status)),
           h('td', { class: 'num nowrap' }, (e.value || '–') + ' ' + unitsShort(e.units)),
           h('td', { class: 'num nowrap' }, e.duration ? fmtDuration(e.duration) : '–'),
-          h('td', null, e.silenced ? h('span', { class: 'faint' }, 'silenced') : e.notify ? 'yes' : h('span', { class: 'faint' }, 'no'))))))));
+          h('td', null, e.silenced ? h('span', { class: 'faint' }, 'silenced') : e.notify ? 'yes' :
+            e.delay_until && e.delay_until > Date.now() / 1000 ? h('span', { class: 'faint', title: 'Waiting for the alert delay' }, 'delayed') : h('span', { class: 'faint' }, 'no'))))))));
     };
     const load = async () => {
       try { data = (await api('alerts/log?limit=2000')) || []; data.sort((a, b) => b.when - a.when || b.id - a.id); draw(); }
@@ -131,43 +140,77 @@ export default function alertsView(root, params) {
     return () => { clearInterval(t); u(); };
   }
 
+  // label filters in Netdata's text form: "key=pattern [pattern…] key2=pattern"
+  function parseLabels(s) {
+    const out = {}; let last = null;
+    for (const w of (s || '').trim().split(/\s+/).filter(Boolean)) {
+      const neg = w.startsWith('!'), body = neg ? w.slice(1) : w, i = body.indexOf('=');
+      if (i > 0) { last = body.slice(0, i); const v = (neg ? '!' : '') + body.slice(i + 1); out[last] = out[last] ? out[last] + ' ' + v : v; }
+      else if (last) out[last] += ' ' + w;
+    }
+    return out;
+  }
+  function labelsText(m) { return Object.keys(m || {}).sort().map(k => k + '=' + m[k]).join(' '); }
+
   // ---------- configuration ----------
   let defsCache = null;
   async function loadDefs() { defsCache = await api('alerts/config'); return defsCache; }
 
   async function editByName(name) {
     const r = defsCache || await loadDefs();
-    const d = (r.alerts || []).find(x => x.name === name);
+    const d = (r.alerts || []).find(x => x.name === name && x.instances > 0) || (r.alerts || []).find(x => x.name === name);
     if (d) editor(d);
   }
 
+  // source groups: "netdata: /path/health.d/x.conf" -> "Netdata", "file:x.yaml" -> "Files"
+  function sourceGroup(s) { return !s ? '?' : s.startsWith('netdata') ? 'Netdata' : s.startsWith('file:') ? 'Files' : s === 'stock' ? 'Vitals stock' : s === 'custom' ? 'Custom' : s === 'config' ? 'Config' : s; }
+  function sourceLabel(s) { return s && s.startsWith('netdata: ') ? 'netdata: ' + s.split('/').pop() : (s || '?'); }
+
   function configTab(el) {
     const filter = h('input', { type: 'search', placeholder: 'Filter definitions…', style: { width: '320px' } });
+    const srcSel = h('select', null, h('option', { value: '' }, 'All sources'));
+    const inUse = h('input', { type: 'checkbox', checked: true });
     const box = h('div', { class: 'card' });
-    el.append(h('div', { class: 'row mb' }, filter, h('span', { class: 'grow' }),
+    const count = h('span', { class: 'faint' });
+    el.append(h('div', { class: 'row mb' }, filter, srcSel, h('label', { class: 'check' }, inUse, 'Only in use'), count, h('span', { class: 'grow' }),
       can(MANAGER) ? h('button', { class: 'btn primary', onclick: () => editor(null) }, icon('plus'), 'New alert') : null), box);
     let data = { alerts: [], errors: {} };
     const draw = () => {
       const q = filter.value.trim().toLowerCase();
-      const rows = (data.alerts || []).filter(d => !q || JSON.stringify(d).toLowerCase().includes(q));
+      const all = data.alerts || [];
+      const groups = [...new Set(all.map(d => sourceGroup(d.source)))].sort();
+      if (srcSel.options.length !== groups.length + 1) {
+        const cur = srcSel.value;
+        srcSel.replaceChildren(h('option', { value: '' }, 'All sources'), ...groups.map(g => h('option', { value: g }, g)));
+        srcSel.value = groups.includes(cur) ? cur : '';
+      }
+      const rows = all.filter(d => (!q || JSON.stringify(d).toLowerCase().includes(q)) && (!srcSel.value || sourceGroup(d.source) === srcSel.value) &&
+        (!inUse.checked || d.instances > 0 || d.source === 'custom'));
+      count.textContent = `${rows.length} of ${all.length} definitions`;
       const errs = Object.entries(data.errors || {});
+      const shown = rows.slice(0, 500);
       box.replaceChildren(
         errs.length ? h('div', { class: 'notice err', style: { margin: '10px' } }, errs.map(([k, v]) => h('div', null, h('b', null, k), ': ', v))) : '',
         h('div', { class: 'table-wrap' }, h('table', { class: 't' },
-          h('thead', null, h('tr', null, ['Alert', 'On', 'Warning', 'Critical', 'Every', 'Source', 'Enabled', ''].map(c => h('th', null, c)))),
-          h('tbody', null, rows.map(d => h('tr', null,
-            h('td', null, h('b', null, d.name), d.summary ? h('div', { class: 'faint' }, d.summary) : null),
+          h('thead', null, h('tr', null, ['Alert', 'On', 'Charts', 'Warning', 'Critical', 'Every', 'Source', 'Enabled', ''].map(c => h('th', null, c)))),
+          h('tbody', null, shown.map(d => h('tr', null,
+            h('td', null, h('b', null, d.name), d.summary ? h('div', { class: 'faint' }, d.summary) : null,
+              d.os || d.host_labels ? h('div', { class: 'faint mono' }, [d.os ? 'os: ' + d.os : '', d.host_labels ? labelsText(d.host_labels) : ''].filter(Boolean).join(' · ')) : null),
             h('td', { class: 'mono' }, d.on),
+            h('td', { class: 'num' }, d.instances || h('span', { class: 'faint' }, '0')),
             h('td', { class: 'mono expr' }, d.warn || '–'),
             h('td', { class: 'mono expr' }, d.crit || '–'),
             h('td', null, d.every || '–'),
-            h('td', null, h('span', { class: 'pill' }, d.source || '?')),
+            h('td', null, h('span', { class: 'pill', title: d.source || '' }, sourceLabel(d.source))),
             h('td', null, d.enabled ? 'yes' : h('span', { class: 'faint' }, 'no')),
             h('td', { class: 'nowrap' }, can(MANAGER) ? [
               h('button', { class: 'btn sm ghost', onclick: () => editor(d) }, icon('edit'), 'Edit'),
               h('button', { class: 'btn sm ghost', onclick: () => toggleDef(d) }, d.enabled ? 'Disable' : 'Enable'),
-              d.source === 'custom' ? h('button', { class: 'btn sm ghost danger', title: 'Delete custom definition', onclick: () => delDef(d) }, icon('trash')) : null] : null)))))));
+              d.source === 'custom' ? h('button', { class: 'btn sm ghost danger', title: 'Delete custom definition', onclick: () => delDef(d) }, icon('trash')) : null] : null))))),
+          rows.length > shown.length ? h('div', { class: 'faint', style: { padding: '10px' } }, `Showing the first ${shown.length}; filter to narrow down.`) : null));
     };
+    srcSel.onchange = draw;
+    inUse.onchange = draw;
     const load = async () => { try { data = await loadDefs(); draw(); } catch (e) { box.replaceChildren(h('div', { class: 'empty' }, e.message)); } };
     filter.oninput = debounce(draw, 120);
     load();
@@ -177,7 +220,7 @@ export default function alertsView(root, params) {
 
   async function toggleDef(d) {
     const copy = { ...d, enabled: !d.enabled };
-    delete copy.source;
+    delete copy.source; delete copy.key; delete copy.instances;
     try { await api('alerts/config', { method: 'POST', body: copy }); toast(copy.enabled ? 'Enabled' : 'Disabled — saved as a custom override'); emitReload(); }
     catch (e) { toast(e.message, true); }
   }
@@ -190,7 +233,8 @@ export default function alertsView(root, params) {
 
   async function editor(d) {
     const isNew = !d;
-    d = d ? { ...d } : { name: '', on: '', lookup: 'average -1m unaligned of *', every: '10s', warn: '$this > 80', crit: '$this > 95', delay: 'down 5m', units: '', summary: '', info: '', enabled: true };
+    if (d) d = { ...d, chart_labels_text: labelsText(d.chart_labels), host_labels_text: labelsText(d.host_labels) };
+    d = d ? d : { name: '', on: '', lookup: 'average -1m unaligned of *', every: '10s', warn: '$this > 80', crit: '$this > 95', delay: 'down 5m', units: '', summary: '', info: '', enabled: true };
     let contexts = [];
     try { contexts = (await api('contexts')).map(c => c.context); } catch (e) { }
     const dl = h('datalist', { id: 'ctx-list' }, contexts.map(c => h('option', { value: c })));
@@ -211,15 +255,20 @@ export default function alertsView(root, params) {
         field('on', 'On context', 'e.g. system.cpu, disk.space', { list: 'ctx-list' }),
         field('charts', 'Charts (pattern)', 'optional, e.g. disk_space.* !disk_space._dev'),
         field('hosts', 'Hosts (pattern)', 'optional, e.g. web* !web-test'),
-        field('lookup', 'Lookup', 'average|min|max|sum -<dur> [unaligned] [percentage] [of dims]', { cls: 'span2' }),
+        field('chart_labels_text', 'Chart labels', 'optional, e.g. mount_point=!/boot* * device=sd*'),
+        field('host_labels_text', 'Host labels', 'optional, e.g. _os=linux role=db*'),
+        field('lookup', 'Lookup', 'METHOD -<dur> [at -<dur>] [unaligned] [percentage] [absolute] [anomaly-bit] [of|foreach dims]; methods: average min max sum median stddev cv percentileN trimmed-meanN incremental-sum countif(>N)…', { cls: 'span2' }),
         field('calc', 'Calc', 'optional expression using $this and dimension names'),
         field('every', 'Evaluate every', 'e.g. 10s, 1m'),
+        field('green', 'Green threshold', 'optional number, available as $green'),
+        field('red', 'Red threshold', 'optional number, available as $red'),
         field('warn', 'Warning when', 'expression, e.g. $this > (($status >= $WARNING) ? 75 : 85)', { cls: 'span2' }),
         field('crit', 'Critical when', 'expression', { cls: 'span2' }),
         field('delay', 'Delay', 'e.g. down 15m multiplier 1.5 max 1h'),
         field('repeat', 'Repeat notifications', 'e.g. warning 1h critical 10m'),
         field('units', 'Units', 'shown with the value'),
-        field('to', 'Recipients', 'role or channel tag routed by notification channels'),
+        field('to', 'Recipients', 'role or channel tag routed by notification channels; "silent" sends nothing'),
+        field('options', 'Options', 'no-clear-notification'),
         field('class', 'Class', 'Utilization, Latency, Errors…'),
         field('type', 'Type', 'System, Web Server…'),
         field('component', 'Component', 'CPU, Disk…'),
@@ -228,10 +277,16 @@ export default function alertsView(root, params) {
       h('label', { class: 'check mt' }, enabled, 'Enabled'),
       dl, result);
     const collect = () => {
+      // fields without an input (kind, os, plugin, module, families, exec) are kept as they were
       const out = {};
+      for (const k of ['kind', 'os', 'plugin', 'module', 'families', 'exec']) if (d[k]) out[k] = d[k];
       for (const [k, inp] of Object.entries(F)) if (inp.value.trim() !== '') out[k] = inp.value.trim();
       out.enabled = enabled.checked;
-      if (d.chart_labels) out.chart_labels = d.chart_labels;
+      for (const k of ['chart_labels', 'host_labels']) {
+        delete out[k + '_text'];
+        const m = parseLabels(F[k + '_text'].value);
+        if (Object.keys(m).length) out[k] = m;
+      }
       return out;
     };
     const test = async () => {

@@ -79,6 +79,9 @@ type Dim struct {
 	last     float64
 	lastT    int64
 	lastAnom bool
+	raw      float64 // last collected value, before the algorithm
+	rawSet   bool
+	valT     int64 // time of the last non-empty value
 }
 
 // New creates the engine. metaDir stores node and chart metadata.
@@ -451,6 +454,30 @@ func (c *Chart) LastValues() map[string]float64 {
 	return m
 }
 
+// DimState is a dimension's latest state, as alert expressions see it.
+type DimState struct {
+	ID, Name string
+	Value    float64 // latest stored value
+	Raw      float64 // latest collected value before the algorithm (the stored value for streamed charts)
+	// CollectedT is when the dimension last had a value.
+	CollectedT int64
+}
+
+// DimStates returns the latest state of every dimension.
+func (c *Chart) DimStates() []DimState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]DimState, len(c.dims))
+	for i, d := range c.dims {
+		raw := d.last
+		if d.rawSet {
+			raw = d.raw
+		}
+		out[i] = DimState{ID: d.Def.ID, Name: d.Def.Name, Value: d.last, Raw: raw, CollectedT: d.valT}
+	}
+	return out
+}
+
 // Collect ingests raw collected values for this chart at time t, applying the
 // dimension algorithms. Used by local collectors.
 func (c *Chart) Collect(t int64, raw map[string]float64) {
@@ -495,6 +522,9 @@ func (c *Chart) CollectElapsed(t int64, elapsed float64, raw map[string]float64)
 			v = math.NaN()
 		}
 		deltas[i] = math.NaN()
+		if ok {
+			d.raw, d.rawSet = v, true
+		}
 		switch d.Def.Algorithm {
 		case model.AlgIncremental, model.AlgPctOfIncRow:
 			if ok && d.hasPrev && !first {
@@ -601,6 +631,9 @@ func (c *Chart) ingest(t int64, vals []float64, anom []bool) {
 		out[i] = a
 		e.Store.Append(d.Key, every, t, v, a)
 		d.last, d.lastT, d.lastAnom = v, t, a
+		if !math.IsNaN(v) {
+			d.valT = t
+		}
 	}
 	c.lastT = t
 	id := c.def.ID

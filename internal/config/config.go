@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"vitals/internal/ai"
 	"vitals/internal/collectors"
 	"vitals/internal/export"
 	"vitals/internal/health"
@@ -73,6 +75,11 @@ type Config struct {
 		StockAlerts *bool         `yaml:"stock_alerts"`
 		Dirs        []string      `yaml:"config_dirs"`
 		Alerts      []*health.Def `yaml:"alerts"`
+		// NetdataAlerts loads a Netdata installation's alert files
+		// (health.d, in Netdata's format): auto (when one is found), yes or no.
+		NetdataAlerts   string `yaml:"netdata_alerts"`
+		NetdataStockDir string `yaml:"netdata_stock_dir"` // default: detected, e.g. /usr/lib/netdata/conf.d/health.d
+		NetdataUserDir  string `yaml:"netdata_user_dir"`  // default: detected, e.g. /etc/netdata/health.d
 	} `yaml:"health"`
 
 	Notifications struct {
@@ -89,6 +96,16 @@ type Config struct {
 	// Plugins configures external collectors: Netdata's plugins (go.d,
 	// python.d, charts.d, ...) and custom ones speaking the same protocol.
 	Plugins plugind.Config `yaml:"plugins"`
+
+	// AI configures the troubleshooting assistant, AI reports and the MCP
+	// server. Settings saved in the dashboard take precedence.
+	AI struct {
+		ai.Settings `yaml:",inline"`
+		Reports     []ai.Schedule `yaml:"reports"`
+		MCP         struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"mcp"`
+	} `yaml:"ai"`
 }
 
 // On returns *b or def when unset.
@@ -110,6 +127,7 @@ func Default() *Config {
 	c.Collectors.PluginDirs = []string{"/etc/vitals/plugins.d", "/usr/libexec/vitals/plugins.d"}
 	c.Health.Dirs = []string{"/etc/vitals/health.d"}
 	c.Stream.Replay = time.Hour
+	c.AI.Settings = ai.Defaults()
 	return c
 }
 
@@ -140,6 +158,16 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	for i := range c.AI.Reports {
+		r := &c.AI.Reports[i]
+		r.Source = "config"
+		if r.ID == "" {
+			r.ID = fmt.Sprintf("config-%d", i)
+		}
+		if err := r.Validate(); err != nil {
+			return nil, fmt.Errorf("%s: ai.reports[%d]: %w", path, i, err)
+		}
+	}
 	for i := range c.Notifications.Channels {
 		ch := &c.Notifications.Channels[i]
 		ch.Source = "config"
@@ -157,10 +185,25 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
-// LoadAlertDirs reads all *.yaml/*.yml alert files from dirs.
+// LoadAlertDirs reads all *.yaml/*.yml alert files from dirs, and *.conf
+// files written in Netdata's health.d format.
 func LoadAlertDirs(dirs []string) ([]*health.Def, error) {
 	var out []*health.Def
+	var errs []string
 	for _, d := range dirs {
+		confs, _ := filepath.Glob(filepath.Join(d, "*.conf"))
+		for _, f := range confs {
+			fh, err := os.Open(f)
+			if err != nil {
+				return nil, err
+			}
+			defs, es := health.ParseNetdataHealth(fh, "file:"+filepath.Base(f))
+			fh.Close()
+			for _, e := range es {
+				errs = append(errs, e.Error())
+			}
+			out = append(out, defs...)
+		}
 		files, _ := filepath.Glob(filepath.Join(d, "*.y*ml"))
 		for _, f := range files {
 			b, err := os.ReadFile(f)
@@ -176,6 +219,9 @@ func LoadAlertDirs(dirs []string) ([]*health.Def, error) {
 			}
 			out = append(out, defs...)
 		}
+	}
+	if len(errs) > 0 {
+		return out, fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return out, nil
 }

@@ -1,6 +1,6 @@
 // Settings: notification channels, users, API tokens, audit log, plugins and collector jobs, agent status, account.
 
-import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce } from '../util.js';
+import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce, clear } from '../util.js';
 import { S, can, VIEWER, MANAGER, ADMIN, nodeName } from '../state.js';
 
 const TABS = [
@@ -9,6 +9,7 @@ const TABS = [
   ['tokens', 'API tokens', ADMIN],
   ['audit', 'Audit log', ADMIN],
   ['plugins', 'Plugins', MANAGER],
+  ['ai', 'AI', ADMIN],
   ['agent', 'Agent', 1],
   ['account', 'Account', VIEWER],
 ];
@@ -22,7 +23,7 @@ export default function settingsView(root, params) {
   const show = () => {
     tabs.replaceChildren(...avail.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', onclick: () => { location.hash = '#/settings/' + k; } }, l)));
     body.replaceChildren();
-    ({ notifications, users, tokens, audit, plugins, agent, account })[tab](body);
+    ({ notifications, users, tokens, audit, plugins, ai: aiSettings, agent, account })[tab](body);
   };
   show();
   return { update(p) { const t = avail.find(x => x[0] === p[0]) ? p[0] : avail[0][0]; if (t !== tab) { tab = t; show(); } return true; } };
@@ -31,6 +32,78 @@ export default function settingsView(root, params) {
 const table = (heads, rows, empty) => rows.length
   ? h('div', { class: 'table-wrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, heads.map(x => h('th', null, x)))), h('tbody', null, rows)))
   : h('div', { class: 'empty' }, empty || 'Nothing here yet.');
+
+// ---------------- AI ----------------
+
+const CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'];
+
+async function aiSettings(el) {
+  let d;
+  try { d = await api('ai/settings'); } catch (e) { el.replaceChildren(h('div', { class: 'card empty' }, e.message)); return; }
+  const s = d.settings;
+  const enabled = h('input', { type: 'checkbox', checked: s.enabled });
+  const provider = h('select', null, [['anthropic', 'Anthropic Claude'], ['openai-compatible', 'OpenAI-compatible server (Ollama, vLLM, LM Studio, llama.cpp…)']].map(([v, l]) => h('option', { value: v, selected: v === s.provider }, l)));
+  const key = h('input', { type: 'password', autocomplete: 'off', placeholder: d.api_key_set ? `Saved (${d.api_key_source}) — leave empty to keep` : 'sk-ant-…' });
+  const clearKey = h('input', { type: 'checkbox' });
+  const models = h('datalist', { id: 'ai-models' }, CLAUDE_MODELS.map(m => h('option', { value: m })));
+  const model = h('input', { type: 'text', value: s.model || '', list: 'ai-models' });
+  const base = h('input', { type: 'text', value: s.base_url || '' });
+  const effort = h('select', null, d.efforts.map(x => h('option', { value: x, selected: x === (s.effort || 'high') }, x)));
+  const maxTokens = h('input', { type: 'number', min: 1024, max: 128000, step: 1024, value: s.max_tokens || d.defaults.max_tokens });
+  const maxSteps = h('input', { type: 'number', min: 1, max: 200, value: s.max_steps || d.defaults.max_steps });
+  const daily = h('input', { type: 'number', min: 0, step: 100000, value: s.daily_tokens || 0 });
+  const minRole = h('select', null, ['viewer', 'manager', 'admin'].map(r => h('option', { value: r, selected: r === (s.min_role || 'viewer') }, r)));
+  const fns = h('input', { type: 'checkbox', checked: s.functions });
+  const keyF = h('label', { class: 'field' }, 'API key', key, h('span', { class: 'hint' }, 'Create one in the Claude Console (console.anthropic.com → API keys). Or set ANTHROPIC_API_KEY for the agent.'));
+  const baseHint = h('span', { class: 'hint' });
+  const baseF = h('label', { class: 'field' }, 'Server URL', base, baseHint);
+  const effortF = h('label', { class: 'field' }, 'Effort', effort, h('span', { class: 'hint' }, 'How thoroughly Claude investigates; higher uses more tokens.'));
+  const sync = () => {
+    const claude = provider.value === 'anthropic';
+    effortF.classList.toggle('hidden', !claude);
+    key.placeholder = d.api_key_set ? `Saved (${d.api_key_source}) — leave empty to keep` : claude ? 'sk-ant-…' : 'Optional';
+    keyF.querySelector('.hint').textContent = claude ? 'Create one in the Claude Console (console.anthropic.com → API keys). Or set ANTHROPIC_API_KEY for the agent.' : 'Only if your server requires one.';
+    base.placeholder = claude ? 'https://api.anthropic.com (default)' : 'http://127.0.0.1:11434/v1';
+    baseHint.textContent = claude ? 'Leave empty unless you use an API gateway.' : 'The /v1 base URL of your server. The model must support tool calling.';
+    model.placeholder = claude ? 'claude-opus-5-5' : 'e.g. qwen3:32b, llama3.3';
+    if (claude && !model.value) model.value = 'claude-opus-5-5';
+  };
+  provider.onchange = () => { if (provider.value !== s.provider) model.value = provider.value === 'anthropic' ? 'claude-opus-5-5' : ''; sync(); };
+  sync();
+  const save = async () => {
+    const body = { enabled: enabled.checked, provider: provider.value, model: model.value.trim(), api_key: key.value.trim(), clear_api_key: clearKey.checked,
+      base_url: base.value.trim(), effort: effort.value, max_tokens: +maxTokens.value, max_steps: +maxSteps.value, daily_tokens: +daily.value, min_role: minRole.value, functions: fns.checked };
+    try { await api('ai/settings', { method: 'POST', body }); toast('AI settings saved'); aiSettings(clear(el)); } catch (e) { toast(e.message, true); }
+  };
+  const mcpURL = location.origin + location.pathname.replace(/[^/]*$/, '') + 'mcp';
+  el.replaceChildren(
+    h('div', { class: 'card panel mb' },
+      h('h2', null, 'AI assistant'),
+      h('p', { class: 'muted', style: { marginTop: 0 } }, 'Troubleshooting chat, alert investigations and reports, using Claude or a model you run yourself. The assistant reads monitoring data through read-only tools.'),
+      h('div', { class: 'mb' }, h('label', { class: 'check' }, enabled, 'Enable the AI assistant')),
+      h('div', { class: 'form-grid' },
+        h('label', { class: 'field span2' }, 'Provider', provider),
+        h('label', { class: 'field' }, 'Model', model, models),
+        keyF, baseF, effortF,
+        h('label', { class: 'field' }, 'Max output tokens per request', maxTokens),
+        h('label', { class: 'field' }, 'Max tool rounds per answer', maxSteps),
+        h('label', { class: 'field' }, 'Daily token budget', daily, h('span', { class: 'hint' }, '0 = unlimited. Counts input and output tokens of all users.')),
+        h('label', { class: 'field' }, 'Who may use it', minRole)),
+      h('div', { class: 'mt' }, h('label', { class: 'check' }, fns, 'Allow the assistant to run read-only functions (processes, network connections, logs, systemd units) with the asking user\'s permissions')),
+      d.api_key_source === 'dashboard' ? h('div', { class: 'mt' }, h('label', { class: 'check' }, clearKey, 'Remove the API key saved in the dashboard')) : null,
+      h('div', { class: 'row mt' },
+        h('span', { class: 'faint' }, d.saved ? 'Saved in the dashboard; these override vitals.yaml.' : 'Showing the values from vitals.yaml (or defaults).'),
+        h('span', { class: 'grow' }),
+        d.saved ? h('button', { class: 'btn', onclick: async () => { if (await confirmDialog('Reset AI settings?', 'The dashboard settings are removed and vitals.yaml applies again.', 'Reset')) { try { await api('ai/settings', { method: 'DELETE' }); aiSettings(clear(el)); } catch (e) { toast(e.message, true); } } } }, 'Reset to config file') : null,
+        h('button', { class: 'btn primary', onclick: save }, 'Save'))),
+    h('div', { class: 'card panel' },
+      h('h2', null, 'MCP server'),
+      h('p', { class: 'muted', style: { marginTop: 0 } }, 'Use this agent\'s data from Claude Code, Claude Desktop, IDEs and other AI clients over the Model Context Protocol. The same read-only tools as the built-in assistant; no model or API key is needed on the agent. Authenticate with an API token (Settings → API tokens).'),
+      h('div', { class: 'kv' },
+        h('div', { class: 'k' }, 'Endpoint'), h('div', { class: 'v mono' }, mcpURL),
+        h('div', { class: 'k' }, 'Claude Code'), h('div', { class: 'v' }, h('pre', { class: 'snippet' }, `claude mcp add --transport http vitals ${mcpURL} \\\n  --header "Authorization: Bearer <api token>"`)),
+        h('div', { class: 'k' }, 'stdio clients'), h('div', { class: 'v' }, h('pre', { class: 'snippet' }, `{\n  "mcpServers": {\n    "vitals": {\n      "command": "vitals",\n      "args": ["mcp", "-url", "${mcpURL}"],\n      "env": { "VITALS_TOKEN": "<api token>" }\n    }\n  }\n}`)))));
+}
 
 // ---------------- notifications ----------------
 

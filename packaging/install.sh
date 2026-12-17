@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install Vitals as a systemd service from a source checkout.
-#   sudo ./packaging/install.sh            # build (needs Go 1.24+) and install
+#   sudo ./packaging/install.sh            # build (needs Go 1.25+) and install
 #   sudo ./packaging/install.sh ./vitals   # install a binary you already built
 #   sudo ./packaging/install.sh --uninstall
 set -eu
@@ -25,7 +25,7 @@ fi
 
 bin=${1:-}
 if [ -z "$bin" ]; then
-  command -v go >/dev/null 2>&1 || { echo "Go 1.24+ is needed to build (or pass a prebuilt binary)" >&2; exit 1; }
+  command -v go >/dev/null 2>&1 || { echo "Go 1.25+ is needed to build (or pass a prebuilt binary)" >&2; exit 1; }
   echo "Building..."
   (cd "$here" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$here/vitals" ./cmd/vitals)
   bin="$here/vitals"

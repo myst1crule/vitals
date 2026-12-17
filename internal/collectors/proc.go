@@ -154,9 +154,13 @@ func (p *Proc) loadavg(b *Batch) {
 		return def("System Overview", "load", "system.load", "System load average", "load", "line", 110, dims(model.AlgAbsolute, 1, 1, "load1", "load5", "load15"))
 	}), map[string]float64{"load1": pf(f[0]), "load5": pf(f[1]), "load15": pf(f[2])})
 	if parts := strings.Split(f[3], "/"); len(parts) == 2 {
-		b.Emit(p.chart("system.active_processes", func() *model.ChartDef {
+		c := b.Emit(p.chart("system.active_processes", func() *model.ChartDef {
 			return def("System Overview", "processes", "system.active_processes", "System active threads", "threads", "line", 405, dims(model.AlgAbsolute, 1, 1, "active"))
 		}), map[string]float64{"active": pf(parts[1])})
+		// chart variables Netdata's alerts expect
+		if v, ok := readInt(procPath("sys/kernel/pid_max")); ok {
+			c.SetVar("pidmax", float64(v))
+		}
 	}
 }
 
@@ -310,9 +314,10 @@ func (p *Proc) misc(b *Batch) {
 	}
 	if v, ok := readInt(procPath("sys/net/netfilter/nf_conntrack_count")); ok {
 		max, _ := readInt(procPath("sys/net/netfilter/nf_conntrack_max"))
-		b.Emit(p.chart("netfilter.conntrack_sockets", func() *model.ChartDef {
+		c := b.Emit(p.chart("netfilter.conntrack_sockets", func() *model.ChartDef {
 			return def("Networking", "netfilter", "netfilter.conntrack_sockets", "Connection tracker connections", "active connections", "line", 5800, dims(model.AlgAbsolute, 1, 1, "connections", "max"))
 		}), map[string]float64{"connections": float64(v), "max": float64(max)})
+		c.SetVar("netfilter_conntrack_max", float64(max))
 	}
 }
 
@@ -506,7 +511,14 @@ func (p *Proc) netdev(b *Batch) {
 			d[1].Multiplier = -mul
 			return d
 		}
-		b.Emit(mk("net", "net.net", "Bandwidth", "kilobits/s", "area", 0, rs([]string{"received", "sent"}, 8, 1000)), map[string]float64{"received": rb, "sent": tb})
+		netc := b.Emit(mk("net", "net.net", "Bandwidth", "kilobits/s", "area", 0, rs([]string{"received", "sent"}, 8, 1000)), map[string]float64{"received": rb, "sent": tb})
+		speed := 0.0 // kilobits/s, 0 when unknown (Netdata's nic_speed_max)
+		if !virtual {
+			if sp, ok := readInt(sysPath("class/net", iface, "speed")); ok && sp > 0 {
+				speed = float64(sp) * 1000
+			}
+		}
+		netc.SetVar("nic_speed_max", speed)
 		b.Emit(mk("net_packets", "net.packets", "Packets", "packets/s", "line", 1, append(rs([]string{"received", "sent"}, 1, 1), model.DimDef{ID: "multicast", Algorithm: model.AlgIncremental})), map[string]float64{"received": rp, "sent": tp, "multicast": rmc})
 		b.Emit(mk("net_errors", "net.errors", "Interface errors", "errors/s", "line", 2, rs([]string{"inbound", "outbound"}, 1, 1)), map[string]float64{"inbound": rerr, "outbound": terr})
 		b.Emit(mk("net_drops", "net.drops", "Interface drops", "drops/s", "line", 3, rs([]string{"inbound", "outbound"}, 1, 1)), map[string]float64{"inbound": rdrop, "outbound": tdrop})
@@ -627,9 +639,12 @@ func (p *Proc) sockstat(b *Batch) {
 				return def("Networking", "sockets", "ipv4.sockstat_sockets", "Sockets used for all address families", "sockets", "line", 5400, dims(model.AlgAbsolute, 1, 1, "used"))
 			}), map[string]float64{"used": kv["used"]})
 		case "TCP:":
-			b.Emit(p.chart("ipv4.sockstat_tcp_sockets", func() *model.ChartDef {
+			c := b.Emit(p.chart("ipv4.sockstat_tcp_sockets", func() *model.ChartDef {
 				return def("Networking", "tcp", "ipv4.sockstat_tcp_sockets", "TCP sockets", "sockets", "line", 5606, dims(model.AlgAbsolute, 1, 1, "alloc", "orphan", "inuse", "timewait"))
 			}), map[string]float64{"alloc": kv["alloc"], "orphan": kv["orphan"], "inuse": kv["inuse"], "timewait": kv["tw"]})
+			if v, ok := readInt(procPath("sys/net/ipv4/tcp_max_orphans")); ok {
+				c.SetVar("tcp_max_orphans", float64(v))
+			}
 		case "UDP:":
 			b.Emit(p.chart("ipv4.sockstat_udp_sockets", func() *model.ChartDef {
 				return def("Networking", "udp", "ipv4.sockstat_udp_sockets", "UDP sockets", "sockets", "line", 5702, dims(model.AlgAbsolute, 1, 1, "inuse"))

@@ -139,8 +139,17 @@ plugins:
 health:
   enabled: true
   stock_alerts: true          # CPU, RAM, disk, network, containers, checks...
-  # Directories of alert files: each *.yaml holds a list of definitions.
+  # Directories of alert files: each *.yaml holds a list of definitions, each
+  # *.conf holds definitions in Netdata's health.d format.
   config_dirs: [/etc/vitals/health.d]
+  # Netdata's own alerts (health.d, in Netdata's format) from a Netdata
+  # installation: auto (when one is found), yes or no. The stock directory is
+  # .../lib/netdata/conf.d/health.d, the user one .../etc/netdata/health.d; a
+  # user file replaces the stock file of the same name. Detected from the
+  # usual install locations and /opt/vitals/netdata unless set here.
+  netdata_alerts: auto
+  # netdata_stock_dir: /usr/lib/netdata/conf.d/health.d
+  # netdata_user_dir: /etc/netdata/health.d
   # Inline definitions (same format). Alerts created in the UI are stored in
   # the data directory and override these by name.
   alerts: []
@@ -218,3 +227,44 @@ exporting: []
 #  - name: mimir
 #    type: prometheus-remote-write
 #    destination: http://mimir:9009/api/v1/push
+
+# AI troubleshooting assistant, AI reports and the MCP server. Settings saved
+# in the dashboard (Settings -> AI) take precedence over these.
+ai:
+  enabled: true
+  provider: anthropic           # anthropic | openai-compatible
+  model: claude-opus-5-5
+  api_key: ""                   # or ANTHROPIC_API_KEY in the environment
+  # base_url: ""                # Claude: only for an API gateway
+  effort: high                  # Claude: low | medium | high | xhigh | max
+  max_tokens: 32000             # output tokens per request
+  max_steps: 40                 # tool rounds per answer
+  daily_tokens: 0               # budget for all users per UTC day; 0 = unlimited
+  min_role: viewer              # who may use it: viewer | manager | admin
+  functions: true               # may run read-only functions (processes, connections, logs)
+  # A model on your own hardware instead (must support tool calling):
+  #   provider: openai-compatible
+  #   base_url: http://127.0.0.1:11434/v1   # Ollama; vLLM, LM Studio, llama.cpp server also work
+  #   model: qwen3:32b
+  #   api_key: ""                           # only if the server needs one
+
+  # Reports written on a schedule (managers can add more in the dashboard).
+  # type: summary | performance | capacity | anomalies | alerts
+  reports: []
+  #  - id: morning
+  #    name: Morning summary
+  #    type: summary
+  #    every: daily               # daily | weekly | monthly
+  #    at: "07:00"                # the agent's local time
+  #    # weekday: monday          # weekly
+  #    # day: 1                   # monthly, 1-28
+  #    # window: 86400            # seconds covered; default: the schedule period
+  #    nodes: ""                  # hostnames or patterns; empty = all
+  #    instructions: ""           # extra focus for the report
+  #    channels: [ops-email]      # notification channel ids or names
+  #    enabled: true
+
+  # Model Context Protocol endpoint (/mcp) for Claude Code, Claude Desktop and
+  # other AI clients; authenticate with an API token.
+  mcp:
+    enabled: true

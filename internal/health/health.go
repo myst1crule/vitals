@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"vitals/internal/engine"
+	"vitals/internal/model"
+	"vitals/internal/pattern"
 )
 
 // Alert statuses (same numeric values as the classic health engine so expressions port over).
@@ -54,44 +56,92 @@ func StatusName(s int) string {
 
 // Def is an alert definition (applies to every chart matching On).
 type Def struct {
-	Name      string            `yaml:"name" json:"name"`
-	On        string            `yaml:"on" json:"on"`
-	Charts    string            `yaml:"charts,omitempty" json:"charts,omitempty"`
-	Hosts     string            `yaml:"hosts,omitempty" json:"hosts,omitempty"`
-	Labels    map[string]string `yaml:"chart_labels,omitempty" json:"chart_labels,omitempty"`
-	Lookup    string            `yaml:"lookup,omitempty" json:"lookup,omitempty"`
-	Calc      string            `yaml:"calc,omitempty" json:"calc,omitempty"`
-	Every     string            `yaml:"every,omitempty" json:"every,omitempty"`
-	Warn      string            `yaml:"warn,omitempty" json:"warn,omitempty"`
-	Crit      string            `yaml:"crit,omitempty" json:"crit,omitempty"`
-	Delay     string            `yaml:"delay,omitempty" json:"delay,omitempty"`
-	Repeat    string            `yaml:"repeat,omitempty" json:"repeat,omitempty"`
-	Units     string            `yaml:"units,omitempty" json:"units,omitempty"`
-	Summary   string            `yaml:"summary,omitempty" json:"summary,omitempty"`
-	Info      string            `yaml:"info,omitempty" json:"info,omitempty"`
-	Class     string            `yaml:"class,omitempty" json:"class,omitempty"`
-	Type      string            `yaml:"type,omitempty" json:"type,omitempty"`
-	Component string            `yaml:"component,omitempty" json:"component,omitempty"`
-	To        string            `yaml:"to,omitempty" json:"to,omitempty"`
-	Enabled   *bool             `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	Source    string            `yaml:"-" json:"source,omitempty"`
+	Name string `yaml:"name" json:"name"`
+	On   string `yaml:"on" json:"on"`
+	// Kind is "alarm" (On names a chart id), "template" (On names a context)
+	// or empty (either), as in Netdata's health.d files.
+	Kind       string            `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Charts     string            `yaml:"charts,omitempty" json:"charts,omitempty"`
+	Hosts      string            `yaml:"hosts,omitempty" json:"hosts,omitempty"`
+	OS         string            `yaml:"os,omitempty" json:"os,omitempty"`
+	Plugin     string            `yaml:"plugin,omitempty" json:"plugin,omitempty"`
+	Module     string            `yaml:"module,omitempty" json:"module,omitempty"`
+	Labels     map[string]string `yaml:"chart_labels,omitempty" json:"chart_labels,omitempty"`
+	HostLabels map[string]string `yaml:"host_labels,omitempty" json:"host_labels,omitempty"`
+	Families   string            `yaml:"families,omitempty" json:"families,omitempty"` // accepted, not used (as in Netdata 2)
+	Lookup     string            `yaml:"lookup,omitempty" json:"lookup,omitempty"`
+	Calc       string            `yaml:"calc,omitempty" json:"calc,omitempty"`
+	Every      string            `yaml:"every,omitempty" json:"every,omitempty"`
+	Green      string            `yaml:"green,omitempty" json:"green,omitempty"`
+	Red        string            `yaml:"red,omitempty" json:"red,omitempty"`
+	Warn       string            `yaml:"warn,omitempty" json:"warn,omitempty"`
+	Crit       string            `yaml:"crit,omitempty" json:"crit,omitempty"`
+	Delay      string            `yaml:"delay,omitempty" json:"delay,omitempty"`
+	Repeat     string            `yaml:"repeat,omitempty" json:"repeat,omitempty"`
+	Options    string            `yaml:"options,omitempty" json:"options,omitempty"`
+	Units      string            `yaml:"units,omitempty" json:"units,omitempty"`
+	Summary    string            `yaml:"summary,omitempty" json:"summary,omitempty"`
+	Info       string            `yaml:"info,omitempty" json:"info,omitempty"`
+	Class      string            `yaml:"class,omitempty" json:"class,omitempty"`
+	Type       string            `yaml:"type,omitempty" json:"type,omitempty"`
+	Component  string            `yaml:"component,omitempty" json:"component,omitempty"`
+	To         string            `yaml:"to,omitempty" json:"to,omitempty"`
+	Exec       string            `yaml:"exec,omitempty" json:"exec,omitempty"` // accepted, not run: Vitals delivers notifications itself
+	Enabled    *bool             `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Source     string            `yaml:"-" json:"source,omitempty"`
 }
 
 // IsEnabled reports whether the definition is active.
 func (d *Def) IsEnabled() bool { return d.Enabled == nil || *d.Enabled }
 
-// Lookup describes a database lookup.
-type Lookup struct {
-	Method     string
-	After      int64
-	Before     int64
-	Dims       []string
-	Percentage bool
-	Absolute   bool
-	Unaligned  bool
+// Key identifies a definition: definitions that share a name but apply to
+// different charts or operating systems are distinct, later ones with the
+// same key replace earlier ones.
+func (d *Def) Key() string {
+	return d.Name + "\x00" + d.On + "\x00" + d.OS + "\x00" + labelsString(d.HostLabels)
 }
 
-// ParseDuration parses durations like 10s, -5m, 1h, 2d, 1w.
+func labelsString(m map[string]string) string {
+	return labelRules(m).String()
+}
+
+func labelRules(m map[string]string) pattern.Labels {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(pattern.Labels, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, pattern.LabelRule{Key: k, Pattern: m[k]})
+	}
+	return out
+}
+
+// Lookup describes a database lookup.
+type Lookup struct {
+	Method       string
+	Param        float64
+	CountIf      string
+	CountIfValue float64
+	After        int64
+	Before       int64
+	Every        int64
+	Dims         []string
+	Foreach      bool // one alert per selected dimension
+	Percentage   bool
+	Absolute     bool
+	Unaligned    bool
+	AnomalyBit   bool
+	MatchIDs     bool
+	MatchNames   bool
+	Null2Zero    bool
+}
+
+// ParseDuration parses durations like 10s, -5m, 1h, 2d, 1w, 1h30m or a bare number of seconds.
 func ParseDuration(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -99,121 +149,261 @@ func ParseDuration(s string) (int64, error) {
 	}
 	neg := strings.HasPrefix(s, "-")
 	s = strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
-	mult := int64(1)
-	unit := s[len(s)-1]
-	num := s
-	switch unit {
-	case 's':
-		num = s[:len(s)-1]
-	case 'm':
-		mult, num = 60, s[:len(s)-1]
-	case 'h':
-		mult, num = 3600, s[:len(s)-1]
-	case 'd':
-		mult, num = 86400, s[:len(s)-1]
-	case 'w':
-		mult, num = 7*86400, s[:len(s)-1]
+	var total float64
+	rest := s
+	for rest != "" {
+		i := 0
+		for i < len(rest) && (rest[i] >= '0' && rest[i] <= '9' || rest[i] == '.') {
+			i++
+		}
+		if i == 0 {
+			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		v, err := strconv.ParseFloat(rest[:i], 64)
+		if err != nil {
+			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		rest = rest[i:]
+		j := 0
+		for j < len(rest) && (rest[j] < '0' || rest[j] > '9') && rest[j] != '.' {
+			j++
+		}
+		mult := 1.0
+		switch rest[:j] {
+		case "", "s", "sec", "secs":
+		case "ms":
+			mult = 0.001
+		case "m", "min", "mins":
+			mult = 60
+		case "h", "hour", "hours":
+			mult = 3600
+		case "d", "day", "days":
+			mult = 86400
+		case "w", "week", "weeks":
+			mult = 7 * 86400
+		case "mo", "month", "months":
+			mult = 30 * 86400
+		case "y", "year", "years":
+			mult = 365 * 86400
+		default:
+			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		total += v * mult
+		rest = rest[j:]
 	}
-	v, err := strconv.ParseFloat(num, 64)
-	if err != nil {
-		return 0, fmt.Errorf("bad duration %q", s)
-	}
-	out := int64(v * float64(mult))
+	out := int64(total)
 	if neg {
 		out = -out
 	}
 	return out, nil
 }
 
-// ParseLookup parses "METHOD AFTER [at BEFORE] [unaligned] [percentage] [absolute] [of DIMS]".
+// parseMethod splits methods like "percentile95", "trimmed-mean5" or "countif(!=1)".
+func parseMethod(l *Lookup, m string) error {
+	m = strings.ToLower(strings.ReplaceAll(m, "_", "-"))
+	arg := ""
+	if i := strings.IndexByte(m, '('); i > 0 && strings.HasSuffix(m, ")") {
+		m, arg = m[:i], m[i+1:len(m)-1]
+	}
+	for _, p := range []string{"percentile", "trimmed-mean", "trimmed-median"} {
+		if strings.HasPrefix(m, p) && len(m) > len(p) {
+			arg, m = m[len(p):], p
+		}
+	}
+	switch m {
+	case "average", "avg", "mean":
+		l.Method = "average"
+	case "median", "trimmed-median":
+		l.Method = "median"
+	case "min", "max", "sum", "incremental-sum", "stddev", "cv", "extremes", "ses", "des":
+		l.Method = m
+	case "ema":
+		l.Method = "ses"
+	case "percentile", "trimmed-mean":
+		l.Method = m
+		if arg != "" {
+			v, err := strconv.ParseFloat(arg, 64)
+			if err != nil || v <= 0 || v >= 100 {
+				return fmt.Errorf("bad %s parameter %q", m, arg)
+			}
+			l.Param = v
+		}
+	case "countif":
+		l.Method = m
+		arg = strings.TrimSpace(arg)
+		if arg == "" {
+			l.CountIf, l.CountIfValue = "!=", 0
+			break
+		}
+		op := ""
+		for _, o := range []string{">=", "<=", "!=", "<>", "==", ">", "<", "=", "!"} {
+			if strings.HasPrefix(arg, o) {
+				op = o
+				break
+			}
+		}
+		val := strings.TrimSpace(arg[len(op):])
+		switch op {
+		case "":
+			op = "=="
+		case "!":
+			op = "!="
+		case "=":
+			op = "=="
+		case "<>":
+			op = "!="
+		}
+		v, err := strconv.ParseFloat(val, 64)
+		if err != nil {
+			return fmt.Errorf("bad countif condition %q", arg)
+		}
+		l.CountIf, l.CountIfValue = op, v
+	default:
+		return fmt.Errorf("unsupported lookup method %q", m)
+	}
+	return nil
+}
+
+// ParseLookup parses Netdata's lookup line:
+//
+//	METHOD AFTER [at BEFORE] [every DURATION] [OPTIONS] [of|foreach DIMENSIONS]
+//
+// DIMENSIONS is the rest of the line, separated by commas or pipes; each one
+// is a simple pattern and may contain spaces.
 func ParseLookup(s string) (*Lookup, error) {
-	w := strings.Fields(s)
-	if len(w) < 2 {
+	type tok struct {
+		w   string
+		end int
+	}
+	var toks []tok
+	for i := 0; i < len(s); {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		j := i
+		for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+			j++
+		}
+		if j > i {
+			toks = append(toks, tok{s[i:j], j})
+		}
+		i = j
+	}
+	if len(toks) < 2 {
 		return nil, fmt.Errorf("lookup needs a method and a duration")
 	}
-	l := &Lookup{Method: strings.ReplaceAll(w[0], "_", "-")}
-	switch l.Method {
-	case "average", "avg", "mean", "median":
-		l.Method = "average"
-	case "min", "max", "sum", "incremental-sum":
-	default:
-		return nil, fmt.Errorf("unsupported lookup method %q", w[0])
+	l := &Lookup{}
+	if err := parseMethod(l, toks[0].w); err != nil {
+		return nil, err
 	}
-	a, err := ParseDuration(w[1])
+	a, err := ParseDuration(toks[1].w)
 	if err != nil {
 		return nil, err
 	}
 	if a > 0 {
 		a = -a
 	}
+	if a == 0 {
+		return nil, fmt.Errorf("lookup duration must not be zero")
+	}
 	l.After = a
-	for i := 2; i < len(w); i++ {
-		switch w[i] {
-		case "at":
-			if i+1 < len(w) {
-				b, err := ParseDuration(w[i+1])
-				if err != nil {
-					return nil, err
-				}
-				if b > 0 {
-					b = -b
-				}
-				l.Before = b
-				i++
+	for i := 2; i < len(toks); i++ {
+		switch strings.ToLower(toks[i].w) {
+		case "at", "every":
+			if i+1 >= len(toks) {
+				return nil, fmt.Errorf("%s needs a duration", toks[i].w)
 			}
-		case "every":
+			v, err := ParseDuration(toks[i+1].w)
+			if err != nil {
+				return nil, err
+			}
+			if toks[i].w == "at" {
+				if v > 0 {
+					v = -v
+				}
+				l.Before = v
+			} else {
+				if v < 0 {
+					v = -v
+				}
+				l.Every = v
+			}
 			i++
 		case "unaligned":
 			l.Unaligned = true
-		case "percentage":
+		case "percentage", "percent":
 			l.Percentage = true
-		case "absolute", "abs":
+		case "absolute", "abs", "absolute-sum":
 			l.Absolute = true
-		case "match-ids", "match-names", "min2max", "null2zero":
+		case "anomaly-bit":
+			l.AnomalyBit = true
+		case "match-ids", "match_ids":
+			l.MatchIDs = true
+		case "match-names", "match_names":
+			l.MatchNames = true
+		case "null2zero":
+			l.Null2Zero = true
+		case "min2max", "raw", "natural-points", "virtual-points":
 		case "of", "foreach":
-			for _, d := range w[i+1:] {
-				for _, p := range strings.Split(d, ",") {
-					if p = strings.TrimSpace(p); p != "" {
-						l.Dims = append(l.Dims, strings.Split(p, "|")...)
-					}
+			l.Foreach = toks[i].w == "foreach"
+			for _, p := range strings.FieldsFunc(s[toks[i].end:], func(r rune) bool { return r == ',' || r == '|' }) {
+				if p = strings.TrimSpace(p); p != "" {
+					l.Dims = append(l.Dims, p)
 				}
 			}
-			i = len(w)
+			i = len(toks)
+		default:
+			return nil, fmt.Errorf("unknown lookup option %q", toks[i].w)
 		}
+	}
+	if l.Foreach && len(l.Dims) == 0 {
+		return nil, fmt.Errorf("foreach needs dimensions")
 	}
 	return l, nil
 }
 
-// simple patterns: space-separated globs, "!" negates, first match wins.
-func matchPattern(pattern, s string) bool {
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" || pattern == "*" {
+// options returns the engine options for this lookup.
+func (l *Lookup) options(dims []string) engine.LookupOptions {
+	if dims == nil {
+		dims = l.Dims
+	}
+	return engine.LookupOptions{Method: l.Method, Param: l.Param, After: l.After, Before: l.Before, Dims: dims,
+		MatchIDs: l.MatchIDs, MatchNames: l.MatchNames, Percentage: l.Percentage, Absolute: l.Absolute,
+		Unaligned: l.Unaligned, AnomalyBit: l.AnomalyBit, CountIf: l.CountIf, CountIfValue: l.CountIfValue, Null2Zero: l.Null2Zero}
+}
+
+// matchPattern matches a simple pattern; an empty pattern matches everything.
+func matchPattern(p, s string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "*" {
 		return true
 	}
-	for _, p := range strings.Fields(pattern) {
-		neg := strings.HasPrefix(p, "!")
-		p = strings.TrimPrefix(p, "!")
-		if ok, _ := path.Match(p, s); ok {
-			return !neg
-		}
-	}
-	return false
+	return pattern.Match(p, s)
 }
 
 type compiled struct {
-	def                 *Def
-	lookup              *Lookup
-	calc, warn, crit    *Expr
-	every               int64
-	up, down            int64
-	repeatWarn, repCrit int64
+	def                     *Def
+	lookup                  *Lookup
+	calc, warn, crit        *Expr
+	every                   int64
+	up, down, maxDelay      int64
+	multiplier              float64
+	repeatWarn, repCrit     int64
+	green, red              float64
+	noClear, silent         bool
+	chartLabels, hostLabels pattern.Labels
 }
 
-// Compile validates and compiles a definition.
+// CompileDef validates and compiles a definition.
 func CompileDef(d *Def) (*compiled, error) {
-	c := &compiled{def: d, every: 10}
+	c := &compiled{def: d, every: 10, multiplier: 1, green: math.NaN(), red: math.NaN()}
 	if d.Name == "" || d.On == "" {
 		return nil, fmt.Errorf("name and on are required")
+	}
+	switch d.Kind {
+	case "", "alarm", "template":
+	default:
+		return nil, fmt.Errorf("kind must be alarm or template")
 	}
 	var err error
 	if d.Lookup != "" {
@@ -233,37 +423,94 @@ func CompileDef(d *Def) (*compiled, error) {
 			return nil, fmt.Errorf("%s: %w", x.nm, err)
 		}
 	}
-	if c.lookup == nil && c.calc == nil {
-		return nil, fmt.Errorf("lookup or calc is required")
+	if c.lookup == nil && c.calc == nil && c.warn == nil && c.crit == nil {
+		return nil, fmt.Errorf("lookup, calc, warn or crit is required")
 	}
 	if d.Every != "" {
 		if c.every, err = ParseDuration(d.Every); err != nil || c.every <= 0 {
 			return nil, fmt.Errorf("every: bad duration %q", d.Every)
 		}
+	} else if c.lookup != nil && c.lookup.Every > 0 {
+		c.every = c.lookup.Every
+	}
+	for _, x := range []struct {
+		src string
+		dst *float64
+		nm  string
+	}{{d.Green, &c.green, "green"}, {d.Red, &c.red, "red"}} {
+		if v := strings.TrimSpace(x.src); v != "" {
+			if *x.dst, err = strconv.ParseFloat(v, 64); err != nil {
+				return nil, fmt.Errorf("%s: not a number", x.nm)
+			}
+		}
 	}
 	w := strings.Fields(d.Delay)
-	for i := 0; i+1 < len(w); i += 2 {
+	for i := 0; i < len(w); i += 2 {
+		if i+1 >= len(w) {
+			return nil, fmt.Errorf("delay: %s needs a value", w[i])
+		}
+		if w[i] == "multiplier" {
+			if c.multiplier, err = strconv.ParseFloat(w[i+1], 64); err != nil || c.multiplier < 1 {
+				return nil, fmt.Errorf("delay: bad multiplier %q", w[i+1])
+			}
+			continue
+		}
 		v, err := ParseDuration(w[i+1])
-		if err != nil && w[i] != "multiplier" {
-			return nil, fmt.Errorf("delay: %w", err)
+		if err != nil || v < 0 {
+			return nil, fmt.Errorf("delay: bad duration %q", w[i+1])
 		}
 		switch w[i] {
 		case "up":
 			c.up = v
 		case "down":
 			c.down = v
+		case "max":
+			c.maxDelay = v
+		default:
+			return nil, fmt.Errorf("delay: unknown keyword %q", w[i])
 		}
+	}
+	if c.maxDelay == 0 {
+		c.maxDelay = int64(float64(max(c.up, c.down)) * c.multiplier)
 	}
 	w = strings.Fields(d.Repeat)
-	for i := 0; i+1 < len(w); i += 2 {
-		v, _ := ParseDuration(w[i+1])
+	for i := 0; i < len(w); i++ {
 		switch w[i] {
-		case "warning":
-			c.repeatWarn = v
-		case "critical":
-			c.repCrit = v
+		case "off":
+			c.repeatWarn, c.repCrit = 0, 0
+		case "warning", "critical":
+			if i+1 >= len(w) {
+				return nil, fmt.Errorf("repeat: %s needs a duration", w[i])
+			}
+			v, err := ParseDuration(w[i+1])
+			if err != nil || v < 0 {
+				return nil, fmt.Errorf("repeat: bad duration %q", w[i+1])
+			}
+			if w[i] == "warning" {
+				c.repeatWarn = v
+			} else {
+				c.repCrit = v
+			}
+			i++
+		default:
+			return nil, fmt.Errorf("repeat: unknown keyword %q", w[i])
 		}
 	}
+	for _, o := range strings.Fields(d.Options) {
+		switch o {
+		case "no-clear-notification":
+			c.noClear = true
+		default:
+			return nil, fmt.Errorf("options: unknown option %q", o)
+		}
+	}
+	for _, t := range strings.Fields(d.To) {
+		if t == "silent" {
+			c.silent = true
+		}
+	}
+	c.chartLabels = labelRules(d.Labels)
+	c.hostLabels = labelRules(d.HostLabels)
 	return c, nil
 }
 
@@ -290,9 +537,11 @@ type Event struct {
 	Component string  `json:"component,omitempty"`
 	To        string  `json:"to,omitempty"`
 	Duration  int64   `json:"duration"` // seconds spent in the old status
-	Silenced  bool    `json:"silenced,omitempty"`
-	Repeat    bool    `json:"repeat,omitempty"`
-	Notify    bool    `json:"notify"`
+	// DelayUntil is when the notification for this change is due (hysteresis).
+	DelayUntil int64 `json:"delay_until,omitempty"`
+	Silenced   bool  `json:"silenced,omitempty"`
+	Repeat     bool  `json:"repeat,omitempty"`
+	Notify     bool  `json:"notify"`
 }
 
 // Silence suppresses notifications for matching alerts.
@@ -342,6 +591,21 @@ type Instance struct {
 	lastNotified     int64
 	silenced         bool
 	err              string
+	dim              string // foreach: the dimension this instance watches
+	name             string // alert name (with the dimension for foreach alerts)
+	// notification hysteresis (Netdata's delay up/down/multiplier/max)
+	curUp, curDown int64
+	delayUntil     int64
+	queued         *Event // change waiting for its delay to expire
+	notified       int    // last status a notification was decided for
+}
+
+// Name returns the alert's name.
+func (in *Instance) Name() string {
+	if in.name != "" {
+		return in.name
+	}
+	return in.c.def.Name
 }
 
 // View is the API representation of an alert instance.
@@ -401,16 +665,16 @@ func New(e *engine.Engine, dataDir string, n Notifier, silences func() []Silence
 	return h
 }
 
-// SetDefs replaces all definitions (later entries override earlier ones with the same name).
+// SetDefs replaces all definitions (later entries override earlier ones with the same Key).
 func (h *Engine) SetDefs(defs []*Def) {
-	byName := map[string]int{}
+	byKey := map[string]int{}
 	var list []*Def
 	for _, d := range defs {
-		if i, ok := byName[d.Name]; ok {
+		if i, ok := byKey[d.Key()]; ok {
 			list[i] = d
 			continue
 		}
-		byName[d.Name] = len(list)
+		byKey[d.Key()] = len(list)
 		list = append(list, d)
 	}
 	var cs []*compiled
@@ -446,24 +710,103 @@ func (h *Engine) Defs() ([]*Def, map[string]string) {
 	return out, errs
 }
 
-func chartMatches(c *compiled, hostname string, ch *engine.Chart) bool {
+// HostLabels returns a node's labels as alert "host labels" filters see
+// them, including _hostname and, for real nodes, _os.
+func HostLabels(info model.HostInfo) map[string]string {
+	out := make(map[string]string, len(info.Labels)+2)
+	for k, v := range info.Labels {
+		out[k] = v
+	}
+	if _, ok := out["_hostname"]; !ok {
+		out["_hostname"] = info.Hostname
+	}
+	if _, ok := out["_os"]; !ok && out["_virtual_node"] != "true" {
+		out["_os"] = osFamily(info)
+	}
+	return out
+}
+
+// osFamily maps a node's OS to Netdata's _os values (linux, freebsd, macos, windows).
+func osFamily(info model.HostInfo) string {
+	s := strings.ToLower(info.OS + " " + info.Kernel)
+	switch {
+	case strings.Contains(s, "freebsd"):
+		return "freebsd"
+	case strings.Contains(s, "darwin"), strings.Contains(s, "mac"):
+		return "macos"
+	case strings.Contains(s, "windows"):
+		return "windows"
+	}
+	return "linux"
+}
+
+func hostMatches(c *compiled, info model.HostInfo, hl map[string]string) bool {
 	d := c.def
-	if !d.IsEnabled() {
+	if !d.IsEnabled() || !matchPattern(d.Hosts, info.Hostname) {
 		return false
 	}
+	if d.OS != "" && !pattern.Match(d.OS, hl["_os"]) {
+		return false
+	}
+	return c.hostLabels.Match(hl)
+}
+
+func chartMatches(c *compiled, ch *engine.Chart) bool {
+	d := c.def
 	def := ch.Def()
-	if d.On != def.Context && d.On != def.ID {
-		return false
-	}
-	if !matchPattern(d.Charts, def.ID) || !matchPattern(d.Hosts, hostname) {
-		return false
-	}
-	for k, v := range d.Labels {
-		if !matchPattern(v, def.Labels[k]) {
+	switch d.Kind {
+	case "alarm":
+		if d.On != def.ID {
+			return false
+		}
+	case "template":
+		if d.On != def.Context {
+			return false
+		}
+	default:
+		if d.On != def.Context && d.On != def.ID {
 			return false
 		}
 	}
-	return true
+	if !matchPattern(d.Charts, def.ID) {
+		return false
+	}
+	if d.Plugin != "" && !pattern.Match(d.Plugin, chartLabel(def, "_collect_plugin")) {
+		return false
+	}
+	if d.Module != "" && !pattern.Match(d.Module, chartLabel(def, "_collect_module")) {
+		return false
+	}
+	return c.chartLabels.Match(def.Labels)
+}
+
+func chartLabel(def *model.ChartDef, k string) string {
+	if v, ok := def.Labels[k]; ok {
+		return v
+	}
+	switch k {
+	case "_collect_plugin":
+		return def.Plugin
+	case "_collect_module":
+		return def.Module
+	}
+	return ""
+}
+
+// targets lists the instances a definition creates on a chart: one, or one
+// per selected dimension for foreach lookups.
+func targets(c *compiled, ch *engine.Chart) []string {
+	if c.lookup == nil || !c.lookup.Foreach {
+		return []string{""}
+	}
+	o := c.lookup.options(nil)
+	var out []string
+	for _, d := range ch.Dims() {
+		if o.Selects(d) {
+			out = append(out, d.Def.ID)
+		}
+	}
+	return out
 }
 
 func (h *Engine) bind(now int64) {
@@ -474,27 +817,54 @@ func (h *Engine) bind(now int64) {
 	seen := map[string]bool{}
 	var added []*Instance
 	for _, host := range h.eng.Hosts() {
-		hn := host.Info().Hostname
+		info := host.Info()
+		hl := HostLabels(info)
+		var hdefs []*compiled
+		for _, c := range defs {
+			if hostMatches(c, info, hl) {
+				hdefs = append(hdefs, c)
+			}
+		}
+		if len(hdefs) == 0 {
+			continue
+		}
 		for _, ch := range host.Charts() {
-			for _, c := range defs {
-				if !chartMatches(c, hn, ch) {
+			for _, c := range hdefs {
+				if !chartMatches(c, ch) {
 					continue
 				}
-				id := host.GUID() + "|" + ch.Def().ID + "|" + c.def.Name
-				seen[id] = true
-				h.mu.RLock()
-				in := h.inst[id]
-				h.mu.RUnlock()
-				if in != nil {
-					in.c, in.chart = c, ch
-					continue
+				for _, dim := range targets(c, ch) {
+					name := c.def.Name
+					if dim != "" {
+						name += "_" + dim
+					}
+					id := host.GUID() + "|" + ch.Def().ID + "|" + name
+					if seen[id] {
+						continue // an earlier definition (an OS variant) already owns it
+					}
+					seen[id] = true
+					h.mu.RLock()
+					in := h.inst[id]
+					h.mu.RUnlock()
+					if in != nil {
+						h.mu.Lock()
+						in.c, in.chart = c, ch
+						h.mu.Unlock()
+						continue
+					}
+					in = &Instance{ID: id, c: c, host: host, chart: ch, Status: StatusUninitialized, Value: math.NaN(), pending: StatusUninitialized,
+						nextRun: now + int64(len(added)%10), dim: dim, notified: StatusUninitialized}
+					if dim != "" {
+						in.name = name
+					}
+					if r, ok := h.restored[id]; ok {
+						in.Status, in.pending, in.LastStatusChange = r.status, r.status, r.since
+						if r.status == StatusWarning || r.status == StatusCritical {
+							in.notified = r.status
+						}
+					}
+					added = append(added, in)
 				}
-				in = &Instance{ID: id, c: c, host: host, chart: ch, Status: StatusUninitialized, Value: math.NaN(), pending: StatusUninitialized,
-					nextRun: now + int64(len(added)%10)}
-				if r, ok := h.restored[id]; ok {
-					in.Status, in.pending, in.LastStatusChange = r.status, r.status, r.since
-				}
-				added = append(added, in)
 			}
 		}
 	}
@@ -512,7 +882,7 @@ func (h *Engine) bind(now int64) {
 	h.mu.Unlock()
 	for _, in := range removed {
 		if in.Status == StatusWarning || in.Status == StatusCritical {
-			h.transition(in, StatusRemoved, now, false)
+			h.transition(in, StatusRemoved, now)
 		}
 	}
 }
@@ -547,16 +917,28 @@ func (h *Engine) Run(stop <-chan struct{}) {
 		for _, in := range due {
 			h.evaluate(in, now)
 		}
+		h.flushNotifications(now)
 		h.checkReachability(now)
 	}
 }
 
-func (h *Engine) resolver(in *Instance, this float64, now int64) Resolver {
+func (h *Engine) resolver(in *Instance, this float64, now, after, before int64) Resolver {
 	info := in.host.Info()
-	vals := in.chart.LastValues()
-	dimsByName := map[string]float64{}
-	for _, d := range in.chart.Dims() {
-		dimsByName[d.Def.Name] = vals[d.Def.ID]
+	states := in.chart.DimStates()
+	byID := make(map[string]int, len(states))
+	byName := make(map[string]int, len(states))
+	for i, d := range states {
+		byID[d.ID] = i
+		byName[d.Name] = i
+	}
+	dim := func(n string) (engine.DimState, bool) {
+		if i, ok := byID[n]; ok {
+			return states[i], true
+		}
+		if i, ok := byName[n]; ok {
+			return states[i], true
+		}
+		return engine.DimState{}, false
 	}
 	return func(name string) (float64, bool) {
 		switch name {
@@ -580,20 +962,44 @@ func (h *Engine) resolver(in *Instance, this float64, now int64) Resolver {
 			return StatusCritical, true
 		case "now":
 			return float64(now), true
+		case "after":
+			return float64(after), true
+		case "before":
+			return float64(before), true
+		case "green":
+			return in.c.green, true
+		case "red":
+			return in.c.red, true
 		case "update_every":
 			return float64(in.chart.Def().UpdateEvery), true
 		case "last_collected_t":
 			return float64(in.chart.LastT()), true
+		case "collected_total_raw":
+			var s float64
+			for _, d := range states {
+				s += d.Raw
+			}
+			return s, true
 		case "active_processors", "cores":
+			if v, ok := in.host.Var(name); ok {
+				return v, true
+			}
 			return float64(info.Cores), true
 		case "ram_total":
 			return float64(info.RAMBytes) / (1 << 20), true
 		}
-		if v, ok := vals[name]; ok {
-			return v, true
+		if d, ok := dim(name); ok {
+			return d.Value, true
 		}
-		if v, ok := dimsByName[name]; ok {
-			return v, true
+		if base, ok := strings.CutSuffix(name, "_raw"); ok {
+			if d, ok := dim(base); ok {
+				return d.Raw, true
+			}
+		}
+		if base, ok := strings.CutSuffix(name, "_last_collected_t"); ok {
+			if d, ok := dim(base); ok {
+				return float64(d.CollectedT), true
+			}
 		}
 		// variables set by collectors (VARIABLE in the plugin protocol)
 		if v, ok := in.chart.Var(name); ok {
@@ -607,26 +1013,26 @@ func (h *Engine) resolver(in *Instance, this float64, now int64) Resolver {
 		other := h.inst[in.host.GUID()+"|"+in.chart.Def().ID+"|"+name]
 		if other == nil {
 			for _, o := range h.inst {
-				if o.host == in.host && o.c.def.Name == name {
+				if o.host == in.host && o.Name() == name {
 					other = o
 					break
 				}
 			}
 		}
+		var ov float64
+		if other != nil {
+			ov = other.Value
+		}
 		h.mu.RUnlock()
 		if other != nil && other != in {
-			return other.Value, true
+			return ov, true
 		}
 		// chart.dimension on the same host
 		if i := strings.LastIndexByte(name, '.'); i > 0 {
 			if ch := in.host.Chart(name[:i]); ch != nil {
-				lv := ch.LastValues()
-				if v, ok := lv[name[i+1:]]; ok {
-					return v, true
-				}
-				for _, d := range ch.Dims() {
-					if d.Def.Name == name[i+1:] {
-						return lv[d.Def.ID], true
+				for _, d := range ch.DimStates() {
+					if d.ID == name[i+1:] || d.Name == name[i+1:] {
+						return d.Value, true
 					}
 				}
 			}
@@ -635,52 +1041,78 @@ func (h *Engine) resolver(in *Instance, this float64, now int64) Resolver {
 	}
 }
 
-// Evaluate computes an instance's value and new status (no side effects).
+// compute evaluates an instance's value and new status (no side effects).
+// warn and crit follow Netdata's rules: an expression that is non-zero raises,
+// zero clears, and NaN or an error leaves it undefined; critical wins over
+// warning, and the alert is undefined only if both are.
 func (h *Engine) compute(in *Instance, now int64) (float64, int, string) {
 	c := in.c
 	this := math.NaN()
+	var after, before int64
 	if c.lookup != nil {
-		l := c.lookup
-		v, ok := in.chart.Lookup(engine.LookupOptions{Method: l.Method, After: l.After, Before: l.Before, Dims: l.Dims, Percentage: l.Percentage, Absolute: l.Absolute, Unaligned: l.Unaligned})
-		if ok {
-			this = v
+		o := c.lookup.options(nil)
+		if in.dim != "" {
+			o.Dims, o.MatchIDs, o.MatchNames = []string{in.dim}, true, false
 		}
+		res, ok := in.chart.LookupWindow(o)
+		after, before = res.After, res.Before
+		if ok {
+			this = res.Value
+		}
+	} else {
+		before = in.chart.LastT()
+		after = before - c.every
 	}
-	r := h.resolver(in, this, now)
+	r := h.resolver(in, this, now, after, before)
 	if c.calc != nil {
 		v, err := c.calc.Eval(r)
 		if err != nil {
-			return math.NaN(), StatusUndefined, err.Error()
+			return math.NaN(), StatusUndefined, "calc: " + err.Error()
 		}
 		this = v
-		r = h.resolver(in, this, now)
+		r = h.resolver(in, this, now, after, before)
 	}
-	if math.IsNaN(this) || math.IsInf(this, 0) {
+	// without lookup or calc there is no value: the status comes from warn/crit alone
+	if (c.lookup != nil || c.calc != nil) && (math.IsNaN(this) || math.IsInf(this, 0)) {
 		return this, StatusUndefined, ""
 	}
 	if c.warn == nil && c.crit == nil {
 		return this, StatusClear, ""
 	}
-	status := StatusClear
-	if c.crit != nil {
-		v, err := c.crit.Eval(r)
+	var errs []string
+	eval := func(x *Expr, nm string) int {
+		if x == nil {
+			return StatusUndefined
+		}
+		v, err := x.Eval(r)
 		if err != nil {
-			return this, StatusUndefined, "crit: " + err.Error()
+			errs = append(errs, nm+": "+err.Error())
+			return StatusUndefined
 		}
-		if v != 0 && !math.IsNaN(v) {
-			return this, StatusCritical, ""
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return StatusUndefined
 		}
+		if v != 0 {
+			return StatusRaised
+		}
+		return StatusClear
 	}
-	if c.warn != nil {
-		v, err := c.warn.Eval(r)
-		if err != nil {
-			return this, StatusUndefined, "warn: " + err.Error()
-		}
-		if v != 0 && !math.IsNaN(v) {
-			status = StatusWarning
-		}
+	status := StatusUndefined
+	switch eval(c.warn, "warn") {
+	case StatusClear:
+		status = StatusClear
+	case StatusRaised:
+		status = StatusWarning
 	}
-	return this, status, ""
+	switch eval(c.crit, "crit") {
+	case StatusClear:
+		if status == StatusUndefined {
+			status = StatusClear
+		}
+	case StatusRaised:
+		status = StatusCritical
+	}
+	return this, status, strings.Join(errs, "; ")
 }
 
 func severity(s int) int {
@@ -699,33 +1131,42 @@ func (h *Engine) evaluate(in *Instance, now int64) {
 	h.mu.Lock()
 	in.Value, in.LastUpdated, in.err = v, now, errMsg
 	cur := in.Status
+	waiting := in.queued != nil
 	h.mu.Unlock()
-	if st == cur {
-		in.pending = cur
-		if (cur == StatusWarning && in.c.repeatWarn > 0 && now-in.lastNotified >= in.c.repeatWarn) ||
-			(cur == StatusCritical && in.c.repCrit > 0 && now-in.lastNotified >= in.c.repCrit) {
-			h.emit(in, cur, cur, now, true, now-in.LastStatusChange)
-		}
+	if st != cur {
+		h.transition(in, st, now)
 		return
 	}
-	if in.pending != st {
-		in.pending, in.pendingSince = st, now
-	}
-	delay := in.c.down
-	if severity(st) > severity(cur) {
-		delay = in.c.up
-	}
-	if st == StatusUndefined || cur == StatusUninitialized {
-		delay = 0
-	}
-	if now-in.pendingSince >= delay {
-		h.transition(in, st, now, true)
+	if !waiting && in.notified == cur && ((cur == StatusWarning && in.c.repeatWarn > 0 && now-in.lastNotified >= in.c.repeatWarn) ||
+		(cur == StatusCritical && in.c.repCrit > 0 && now-in.lastNotified >= in.c.repCrit)) {
+		h.emit(in, cur, cur, now, true, now-in.LastStatusChange)
 	}
 }
 
-func (h *Engine) transition(in *Instance, st int, now int64, keep bool) {
+// transition changes an instance's status at once and logs it. Its
+// notification waits for the delay: the down delay when the alert improves,
+// the up delay when it gets worse. A change that arrives while the previous
+// delay is still running multiplies both delays (up to max), so a flapping
+// alert notifies less and less often, and it supersedes the change that was
+// waiting.
+func (h *Engine) transition(in *Instance, st int, now int64) {
+	c := in.c
 	h.mu.Lock()
 	old := in.Status
+	if now > in.delayUntil {
+		in.curUp, in.curDown = c.up, c.down
+	} else {
+		in.curUp = int64(float64(in.curUp) * c.multiplier)
+		in.curDown = int64(float64(in.curDown) * c.multiplier)
+		if c.maxDelay > 0 {
+			in.curUp, in.curDown = min(in.curUp, c.maxDelay), min(in.curDown, c.maxDelay)
+		}
+	}
+	delay := in.curDown
+	if severity(st) > severity(old) {
+		delay = in.curUp
+	}
+	in.delayUntil = now + delay
 	in.Status = st
 	in.pending = st
 	var dur int64
@@ -755,6 +1196,16 @@ func fmtValue(v float64, units string) string {
 	return s
 }
 
+func statusOf(name string) int {
+	for s := StatusRemoved; s <= StatusCritical; s++ {
+		if StatusName(s) == name {
+			return s
+		}
+	}
+	return StatusUndefined
+}
+
+// emit logs a status change (or a repeat) and queues its notification.
 func (h *Engine) emit(in *Instance, old, st int, now int64, repeat bool, dur int64) {
 	d := in.c.def
 	info := in.host.Info()
@@ -765,41 +1216,125 @@ func (h *Engine) emit(in *Instance, old, st int, now int64, repeat bool, dur int
 	}
 	h.mu.Lock()
 	h.nextID++
-	ev := Event{ID: h.nextID, When: now, Instance: in.ID, Alert: d.Name, Host: info.GUID, Hostname: info.Hostname, Chart: def.ID, Context: def.Context,
+	ev := Event{ID: h.nextID, When: now, Instance: in.ID, Alert: in.Name(), Host: info.GUID, Hostname: info.Hostname, Chart: def.ID, Context: def.Context,
 		OldStatus: StatusName(old), Status: StatusName(st), Value: in.Value, ValueStr: fmtValue(in.Value, units), Units: units,
 		Summary: expand(d.Summary, in, def.ID), Info: expand(d.Info, in, def.ID), Class: d.Class, Type: d.Type, Component: d.Component, To: d.To, Repeat: repeat}
 	ev.Duration = dur
+	if !repeat && in.delayUntil > now {
+		ev.DelayUntil = in.delayUntil
+	}
 	h.mu.Unlock()
 	if ev.Summary == "" {
-		ev.Summary = d.Name
+		ev.Summary = in.Name()
 	}
-	// notify on raised alerts and on recoveries
-	ev.Notify = st == StatusWarning || st == StatusCritical || ((st == StatusClear || st == StatusRemoved) && (old == StatusWarning || old == StatusCritical))
-	if ev.Notify && h.silences != nil {
+	if repeat {
+		ev.Notify = true
+		h.deliver(in, ev, now)
+		return
+	}
+	h.record(ev)
+	h.mu.Lock()
+	in.queued = &ev // supersedes a change still waiting for its delay
+	h.mu.Unlock()
+	if ev.DelayUntil == 0 {
+		h.deliver(in, ev, now)
+	}
+}
+
+// flushNotifications delivers queued changes whose delay has expired.
+func (h *Engine) flushNotifications(now int64) {
+	h.mu.RLock()
+	var due []*Instance
+	for _, in := range h.inst {
+		if in.queued != nil && in.queued.DelayUntil <= now {
+			due = append(due, in)
+		}
+	}
+	h.mu.RUnlock()
+	for _, in := range due {
+		h.mu.Lock()
+		ev := in.queued
+		h.mu.Unlock()
+		if ev != nil {
+			h.deliver(in, *ev, now)
+		}
+	}
+}
+
+// deliver decides whether a change is worth a notification, as Netdata does:
+// a raised status is notified unless it was the last one notified, a recovery
+// only after a notified raise (and not with no-clear-notification), and
+// nothing for "to: silent" or matching silences.
+func (h *Engine) deliver(in *Instance, ev Event, now int64) {
+	c := in.c
+	st := statusOf(ev.Status)
+	h.mu.Lock()
+	if !ev.Repeat {
+		if in.queued != nil && in.queued.ID == ev.ID {
+			in.queued = nil
+		}
+	}
+	notify := ev.Repeat
+	switch {
+	case ev.Repeat:
+	case st == StatusWarning || st == StatusCritical:
+		notify = in.notified != st
+		in.notified = st
+	case st == StatusClear || st == StatusRemoved:
+		notify = (in.notified == StatusWarning || in.notified == StatusCritical) && !c.noClear
+		in.notified = st
+	}
+	h.mu.Unlock()
+	if c.silent {
+		notify = false
+	}
+	ev.Notify = notify
+	if notify && h.silences != nil {
 		for _, s := range h.silences() {
-			if s.Matches(d.Name, info.Hostname, def.Context, ev.Status, now) || (st == StatusClear && s.Matches(d.Name, info.Hostname, def.Context, ev.OldStatus, now)) {
+			if s.Matches(ev.Alert, ev.Hostname, ev.Context, ev.Status, now) || (st == StatusClear && s.Matches(ev.Alert, ev.Hostname, ev.Context, ev.OldStatus, now)) {
 				ev.Silenced = true
 				break
 			}
 		}
 	}
+	h.mu.Lock()
 	in.silenced = ev.Silenced
-	if !repeat || ev.Notify {
-		h.record(ev)
+	h.mu.Unlock()
+	if ev.Repeat {
+		if notify {
+			h.record(ev)
+		}
+	} else {
+		h.updateEvent(ev.ID, func(e *Event) { e.Notify, e.Silenced = ev.Notify, ev.Silenced })
 	}
-	if ev.Notify && !ev.Silenced && h.notifier != nil {
+	if notify && !ev.Silenced && h.notifier != nil {
+		h.mu.Lock()
 		in.lastNotified = now
+		h.mu.Unlock()
 		h.notifier.Notify(ev)
 	}
 }
 
+// updateEvent changes a logged event in memory (the file keeps the original line until it is compacted).
+func (h *Engine) updateEvent(id int64, f func(*Event)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := len(h.events) - 1; i >= 0 && i >= len(h.events)-5000; i-- {
+		if h.events[i].ID == id {
+			f(&h.events[i])
+			return
+		}
+	}
+}
+
 func expand(s string, in *Instance, chart string) string {
-	if !strings.Contains(s, "${") {
+	if !strings.Contains(s, "${") && !strings.Contains(s, "$") {
 		return s
 	}
-	r := strings.NewReplacer("${label:", "${", "${chart}", chart, "${host}", in.host.Info().Hostname, "${alert}", in.c.def.Name)
-	s = r.Replace(s)
 	def := in.chart.Def()
+	r := strings.NewReplacer("${label:", "${", "${chart}", chart, "${host}", in.host.Info().Hostname, "${alert}", in.Name(),
+		"${family}", def.Family, "${context}", def.Context, "${units}", def.Units, "${dimension}", in.dim)
+	s = r.Replace(s)
 	for k, v := range def.Labels {
 		s = strings.ReplaceAll(s, "${"+k+"}", v)
 	}
@@ -964,7 +1499,7 @@ func (h *Engine) Log(after int64, limit int, host string) []Event {
 
 func (h *Engine) view(in *Instance) View {
 	d := in.c.def
-	v := View{ID: in.ID, Name: d.Name, Host: in.host.GUID(), Hostname: in.host.Info().Hostname, HostOnline: in.host.Local || in.host.Online(),
+	v := View{ID: in.ID, Name: in.Name(), Host: in.host.GUID(), Hostname: in.host.Info().Hostname, HostOnline: in.host.Local || in.host.Online(),
 		Status: StatusName(in.Status), Summary: d.Summary, Info: d.Info, Class: d.Class, Type: d.Type, Component: d.Component,
 		LastUpdated: in.LastUpdated, LastStatusChange: in.LastStatusChange, Every: in.c.every, Lookup: d.Lookup, Calc: d.Calc, Warn: d.Warn, Crit: d.Crit,
 		Source: d.Source, Silenced: in.silenced, Error: in.err, Units: d.Units}
@@ -1031,6 +1566,17 @@ func statusRank(s string) int {
 	return 0
 }
 
+// InstanceCounts returns how many alert instances each definition (by Key) has.
+func (h *Engine) InstanceCounts() map[string]int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := map[string]int{}
+	for _, in := range h.inst {
+		out[in.c.def.Key()]++
+	}
+	return out
+}
+
 // Counts returns raised alert counts per host GUID.
 func (h *Engine) Counts() map[string][2]int {
 	h.mu.RLock()
@@ -1052,11 +1598,13 @@ func (h *Engine) Counts() map[string][2]int {
 
 // TestResult is the outcome of evaluating a draft definition.
 type TestResult struct {
-	Host   string   `json:"host"`
-	Chart  string   `json:"chart"`
-	Value  *float64 `json:"value"`
-	Status string   `json:"status"`
-	Error  string   `json:"error,omitempty"`
+	Host  string `json:"host"`
+	Chart string `json:"chart"`
+	// Dimension is set for foreach alerts.
+	Dimension string   `json:"dimension,omitempty"`
+	Value     *float64 `json:"value"`
+	Status    string   `json:"status"`
+	Error     string   `json:"error,omitempty"`
 }
 
 // Test evaluates a draft definition against all matching charts.
@@ -1068,20 +1616,25 @@ func (h *Engine) Test(d *Def) ([]TestResult, error) {
 	now := time.Now().Unix()
 	var out []TestResult
 	for _, host := range h.eng.Hosts() {
-		hn := host.Info().Hostname
+		info := host.Info()
+		if !hostMatches(c, info, HostLabels(info)) {
+			continue
+		}
 		for _, ch := range host.Charts() {
-			if !chartMatches(c, hn, ch) {
+			if !chartMatches(c, ch) {
 				continue
 			}
-			in := &Instance{c: c, host: host, chart: ch, Status: StatusClear}
-			v, st, e := h.compute(in, now)
-			r := TestResult{Host: hn, Chart: ch.Def().ID, Status: StatusName(st), Error: e}
-			if !math.IsNaN(v) && !math.IsInf(v, 0) {
-				r.Value = &v
-			}
-			out = append(out, r)
-			if len(out) >= 200 {
-				return out, nil
+			for _, dim := range targets(c, ch) {
+				in := &Instance{c: c, host: host, chart: ch, Status: StatusClear, dim: dim}
+				v, st, e := h.compute(in, now)
+				r := TestResult{Host: info.Hostname, Chart: ch.Def().ID, Dimension: dim, Status: StatusName(st), Error: e}
+				if !math.IsNaN(v) && !math.IsInf(v, 0) {
+					r.Value = &v
+				}
+				out = append(out, r)
+				if len(out) >= 200 {
+					return out, nil
+				}
 			}
 		}
 	}

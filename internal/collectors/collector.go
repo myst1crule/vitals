@@ -40,12 +40,13 @@ type Batch struct {
 
 // Emit defines (if needed) and collects one chart. Dimension values are raw;
 // the chart's dimension algorithms are applied by the engine.
-func (b *Batch) Emit(def *model.ChartDef, vals map[string]float64) {
+func (b *Batch) Emit(def *model.ChartDef, vals map[string]float64) *engine.Chart {
 	if def.Plugin == "" {
 		def.Plugin = b.plugin
 	}
 	c := b.host.DefineChart(def)
 	c.Collect(b.T, vals)
+	return c
 }
 
 // Runner schedules collectors.

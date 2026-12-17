@@ -1,7 +1,7 @@
 // VChart: a chart card backed by uPlot, fed from /api/v1/data or /api/v1/composite.
 
 import { h, icon, api, qs, unitScale, fmtNum, fmtTime, seriesStyle, cssVar, popupMenu, downloadText, modal } from './util.js';
-import { S, on, emit, setTime, setHighlight, isLive, resetLive, nodeName } from './state.js';
+import { S, on, emit, setTime, setHighlight, isLive, resetLive, nodeName, absTime } from './state.js';
 
 const all = new Set();
 const visible = new Set();
@@ -120,6 +120,12 @@ export class VChart {
     items.push({ label: 'Export CSV', icon: 'csv', action: () => this.csv() });
     items.push({ label: 'Show as table', icon: 'table', action: () => this.table() });
     items.push({ label: 'Add to dashboard', icon: 'pin', action: () => emit('pin', { ...this.spec, title: this.titleText() }) });
+    if ((S.me.level || 0) >= 2) items.push({ label: 'Ask AI about this chart', icon: 'ai', action: () => {
+      const w = S.highlight || absTime();
+      const t = { after: w.after, before: S.highlight || S.time.before > 0 ? w.before : 0 };
+      emit('askai', { message: `Explain what the chart "${this.titleText()}" shows in this window: is anything unusual, why, and should I act?`,
+        chart: this.spec.chart || this.spec.context, node: this.spec.host || (this.spec.hosts && this.spec.hosts.length === 1 ? this.spec.hosts[0] : undefined), ...t });
+    } });
     if (this.hidden.size) items.push({ label: 'Show all dimensions', action: () => { this.hidden.clear(); this.rebuild(); } });
     popupMenu(anchor, items, { alignRight: true });
   }

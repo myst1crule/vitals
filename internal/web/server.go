@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"vitals/internal/ai"
 	"vitals/internal/auth"
 	"vitals/internal/collectors"
 	"vitals/internal/config"
@@ -53,6 +54,9 @@ type Server struct {
 	CfgChannels  []notify.Channel
 	ReloadAlerts func()
 	Started      time.Time
+	AI           *ai.Assistant
+	Reports      *ai.Scheduler
+	MCP          *ai.MCPServer
 
 	mux *http.ServeMux
 }
@@ -151,6 +155,24 @@ func (s *Server) Handler() http.Handler {
 	s.api("GET /api/v1/audit", A, func(http.ResponseWriter, *http.Request, auth.Identity) (any, error) {
 		return s.State.AuditLog(1000), nil
 	})
+
+	// AI assistant, reports and MCP
+	s.api("GET /api/v1/ai/status", R, s.aiStatus)
+	m.Handle("POST /api/v1/ai/chat", s.aiChat())
+	m.Handle("POST /api/v1/ai/reports", s.aiReport())
+	s.api("GET /api/v1/ai/conversations", V, s.aiConversations)
+	s.api("GET /api/v1/ai/conversations/{id}", V, s.aiConversation)
+	s.api("DELETE /api/v1/ai/conversations/{id}", V, s.deleteAIConversation)
+	s.api("GET /api/v1/ai/settings", A, s.aiSettings)
+	s.api("POST /api/v1/ai/settings", A, s.putAISettings)
+	s.api("DELETE /api/v1/ai/settings", A, s.resetAISettings)
+	s.api("GET /api/v1/ai/schedules", M, s.aiSchedules)
+	s.api("POST /api/v1/ai/schedules", M, s.putAISchedule)
+	s.api("DELETE /api/v1/ai/schedules/{id}", M, s.deleteAISchedule)
+	s.api("POST /api/v1/ai/schedules/{id}/run", M, s.runAISchedule)
+	m.HandleFunc("POST /mcp", s.mcp)
+	m.HandleFunc("GET /mcp", s.mcp)
+	m.HandleFunc("DELETE /mcp", s.mcp)
 
 	// streaming
 	if s.Receiver != nil && s.Receiver.Enabled() {
@@ -697,13 +719,16 @@ func (s *Server) alertLog(w http.ResponseWriter, r *http.Request, _ auth.Identit
 
 func (s *Server) alertConfig(w http.ResponseWriter, r *http.Request, _ auth.Identity) (any, error) {
 	defs, errs := s.Health.Defs()
+	counts := s.Health.InstanceCounts()
 	type out struct {
 		*health.Def
-		Enabled bool `json:"enabled"`
+		Enabled   bool   `json:"enabled"`
+		Key       string `json:"key"`
+		Instances int    `json:"instances"` // charts the definition is bound to now
 	}
 	var list []out
 	for _, d := range defs {
-		list = append(list, out{d, d.IsEnabled()})
+		list = append(list, out{d, d.IsEnabled(), d.Key(), counts[d.Key()]})
 	}
 	return map[string]any{"alerts": list, "errors": errs}, nil
 }

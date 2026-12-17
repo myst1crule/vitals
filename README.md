@@ -12,7 +12,10 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Resolution & retention | Per-second collection; three storage tiers (per-second, per-minute, per-hour) sized by disk budget. |
 | Anomaly detection | An unsupervised model per metric, scoring every sample. Anomaly ribbon on every chart, node anomaly rate, anomaly advisor. |
 | Metric correlations | Highlight an interval and rank every metric by how much it changed (KS two-sample test or volume), on values or anomaly rates. |
-| Alerts | 21 stock alerts plus your own, created and **tested from the UI**, or from YAML. Netdata-style expressions, lookups, hysteresis, delays, repeats. |
+| AI troubleshooting | A chat assistant that investigates with live data (metrics, alerts, anomalies, correlations, processes, logs) and explains root causes. "Ask AI" on alerts, charts, anomalies and correlations. Claude, or a model you run yourself. See [AI troubleshooting and reports](#ai-troubleshooting-and-reports). |
+| AI reports | Infrastructure summary, performance optimization, capacity planning, anomaly analysis and alert review, on demand or scheduled, delivered by email, Slack, Teams, Telegram, webhooks... |
+| MCP server | Every node's data for Claude Code, Claude Desktop, IDEs and other AI clients, over the Model Context Protocol. |
+| Alerts | **Netdata's own health.d alerts** (all 1,180 of them, read from a Netdata install), 21 Vitals stock alerts, and your own, created and **tested from the UI**, or in YAML or Netdata's format. Netdata expressions, lookups, label filters, hysteresis, flap damping, repeats. |
 | Silencing | Silencing rules by alert, node, context and severity, with time windows. |
 | Notifications | Webhook, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie, Splunk On-Call, Alertmanager, ntfy, Gotify, Pushover, Mattermost, Rocket.Chat, Google Chat, Matrix, Twilio SMS, email (SMTP) and custom scripts. All of them, any number of channels, with routing filters. |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
@@ -31,7 +34,7 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 ## Quick start
 
 ```sh
-go build -o vitals ./cmd/vitals         # Go 1.24+, no cgo
+go build -o vitals ./cmd/vitals         # Go 1.25+, no cgo
 sudo ./vitals                            # data in /var/lib/vitals, dashboard on :19990
 ```
 
@@ -70,6 +73,7 @@ docker run -d --name vitals --pid=host --network=host \
 ```
 vitals [-config FILE] [-data-dir DIR] [-listen ADDR] [run]
 vitals [-config FILE] reset-password USER     # reads the new password from stdin
+vitals mcp [-url URL] [-token-file FILE]      # MCP over stdio, for clients without HTTP support
 vitals -version
 ```
 
@@ -104,6 +108,16 @@ Children send chart definitions, every sample and its anomaly bit over a gzip-co
 
 ## Alerts
 
+### Netdata's alerts
+
+Vitals reads the alert files of a Netdata installation, in Netdata's format, at startup and whenever alerts change: the stock ones in `/usr/lib/netdata/conf.d/health.d` and your edits in `/etc/netdata/health.d` (a file there replaces the stock file of the same name, as in Netdata). `netdata.conf`'s `[health]` keys `enabled`, `enable stock health configuration` and `enabled alarms` are honoured. The installation is found automatically, including the one `packaging/netdata-plugins.sh` unpacks into `/opt/vitals/netdata`; set `health.netdata_stock_dir` / `netdata_user_dir` to point elsewhere, or `health.netdata_alerts: no` to turn this off. Nothing from Netdata is copied into Vitals.
+
+They bind to Vitals' own charts (CPU, load, RAM, swap, disks, network interfaces, TCP/UDP, softnet, entropy, file descriptors, processes, conntrack, anomaly rate...) and to the charts of the Netdata collectors Vitals runs, the same way they do in Netdata. Where a Netdata alert covers a chart, Vitals' own stock alert for it steps aside. In *Alerts → Configuration* the source filter and the *Only in use* switch show which definitions are bound and to how many charts.
+
+You can also drop `*.conf` files in Netdata's format into `/etc/vitals/health.d` next to YAML ones.
+
+### Vitals alerts
+
 Stock alerts cover CPU, iowait, load, RAM, swap, OOM kills, disk space and inodes, disk utilization, network errors, TCP listen overflows, file descriptors, conntrack, node anomaly rate, container memory and the HTTP, port and certificate checks. Override any of them by name (in a file or from the UI), disable them, or write your own:
 
 ```yaml
@@ -123,9 +137,16 @@ Stock alerts cover CPU, iowait, load, RAM, swap, OOM kills, disk space and inode
 
 Quote expressions in YAML: the `? :` operator otherwise confuses the parser.
 
-- **lookup**: `average|min|max|sum|incremental-sum -<duration> [at -<offset>] [unaligned] [percentage] [absolute] [of dim1,dim2|*]` → `$this`.
-- **calc**: optional expression over `$this`, the latest value of any dimension (`$user`), other alerts on the same chart or node (`$cpu_usage`), `$now`, `$update_every`, `$last_collected_t`, `$cores`, `$ram_total` (MiB) and functions such as `abs()`, `min()`, `max()`.
-- **warn / crit**: expressions; `$status`, `$WARNING`, `$CRITICAL`, `$this`, `AND`, `OR`, `NOT`, ternaries, comparisons and arithmetic.
+Every key of Netdata's format is available (YAML names in brackets where they differ):
+
+- **on** with **kind** `template` (a context) or `alarm` (a chart id); without kind, either.
+- **lookup**: `METHOD -<duration> [at -<offset>] [every <duration>] [unaligned] [percentage] [absolute] [anomaly-bit] [match-ids|match-names] [null2zero] [of|foreach DIMENSIONS]` → `$this`. Methods: `average`, `median`, `min`, `max`, `sum`, `incremental-sum`, `stddev`, `cv`, `percentileN`, `trimmed-meanN`, `extremes`, `ses`, `des`, `countif(>N)` (percentage of points matching). Dimensions are comma or pipe separated patterns and may contain spaces (`of reserved for root`); the selected dimensions are summed; `foreach` creates one alert per dimension. Without `unaligned` the window is aligned to its own duration, as in Netdata.
+- **calc**: optional expression over `$this`, any dimension by id or name (`$user`), `$<dim>_raw`, `$<dim>_last_collected_t`, chart and node variables set by collectors, other alerts on the same chart or node (`$cpu_usage`), `chart.dimension` on the same node, `$now`, `$after`, `$before`, `$update_every`, `$last_collected_t`, `$green`, `$red`, `$active_processors`, `$ram_total` (MiB) and `abs()`, `min()`, `max()`, `round()`, `isnan()`.
+- **warn / crit**: expressions; `$status`, `$WARNING`, `$CRITICAL`, `$this`, `AND`, `OR`, `NOT`, ternaries, comparisons (`nan == nan` is true, as in Netdata) and arithmetic.
+- **chart labels** (`chart_labels`) and **host labels** (`host_labels`): `key=pattern` filters; the label must exist and match. Nodes get `_os` and `_hostname`. Also **os**, **hosts**, **charts**, **plugin**, **module**.
+- **green / red**: thresholds available as `$green` / `$red`.
+- **delay**: `up U down D multiplier M max X`. A change is logged at once; its notification waits U (getting worse) or D (getting better), a change that arrives meanwhile supersedes it and multiplies both delays up to X, so flapping alerts go quiet. A status is never notified twice in a row, and a recovery only after a notified problem.
+- **repeat**: `warning 1h critical 10m` re-notifies while raised. **options**: `no-clear-notification`. **to**: recipient tags; `silent` sends nothing. `exec` is accepted and ignored (Vitals sends notifications itself).
 - **Test** in the UI evaluates a draft against every matching chart before you save it.
 
 Every status change is kept in the alert log. Silencing rules mute notifications (alerts keep being evaluated and logged).
@@ -137,6 +158,66 @@ Add channels in *Settings → Notifications* or in `vitals.yaml`. Each channel c
 ## Machine learning
 
 For each dimension Vitals trains a small k-means model (k=2) on six features (the value's differences, smoothed, with lagged copies) over the last `train_window` (6h by default) and retrains hourly. A sample is flagged anomalous when its distance to the nearest cluster centre reaches `threshold` (0.99) of the range of distances seen in training, i.e. it looks unlike almost anything in the recent history. Anomaly bits are stored with the samples, so anomaly rates are available at every tier and for every past window. Isolated flags are normal; real incidents show up as many metrics turning anomalous together, which the node anomaly rate and the advisor surface. Models train from the stored history, so they resume right after a restart. Set `ml.enabled: false` to turn it off.
+
+## AI troubleshooting and reports
+
+The **AI assistant** page is a chat that investigates your infrastructure the way an engineer would: it lists the nodes, checks raised alerts and their history, reads metrics over any window, ranks anomalies, runs metric correlations around an incident, and (with your permissions) looks at processes, network connections, logs and systemd units on any node. It shows each step it takes, then explains what it found, how sure it is and what to do, with commands. Its tools are read-only.
+
+Start a conversation from the page, or with **Ask AI** on an alert, on any chart's menu, in the anomaly advisor and after a correlation run: the question then carries the node, chart, alert and time window. Conversations are saved per user and can be continued, downloaded as Markdown or deleted.
+
+**Reports** (the *Reports* tab) write a standalone document about a period:
+
+| Report | Covers |
+|---|---|
+| Infrastructure summary | node status, alerts, anomalies, resource peaks, incidents, recommendations |
+| Performance optimization | CPU, memory, storage, network and application bottlenecks, ranked by impact, with the changes to make |
+| Capacity planning | usage, growth per day and time until disks, memory, CPU, bandwidth or limits run out |
+| Anomaly analysis | what the ML models flagged, grouped into incidents, with likely causes |
+| Alert review | noisy, flapping and stuck alerts with tuning suggestions (config lines), and missing alerts |
+
+Generate one for any period and set of nodes, or **schedule** it daily, weekly or monthly (managers, in the UI or in `vitals.yaml`). Scheduled reports are shared with everyone who may use the assistant, and can be sent to notification channels: email, Slack, Mattermost, Rocket.Chat, Discord, Teams, Google Chat, Telegram, Matrix, ntfy, Gotify, Pushover, webhooks and scripts. A follow-up question on a report continues in your own copy.
+
+### Setting it up
+
+The assistant needs a model. With **Claude** (the default, `claude-opus-5-5`), add an API key from the [Claude Console](https://console.anthropic.com/) in *Settings → AI*, as `ai.api_key` in `vitals.yaml`, or as `ANTHROPIC_API_KEY` in the agent's environment:
+
+```yaml
+ai:
+  api_key: sk-ant-...
+  effort: high            # low | medium | high | xhigh | max: how thoroughly it investigates
+  daily_tokens: 2000000   # optional budget for all users (0 = unlimited)
+  min_role: viewer        # who may use it: viewer | manager | admin
+```
+
+To keep everything on your own hardware, point it at any **OpenAI-compatible server** with a model that supports tool calling (Ollama, vLLM, LM Studio, llama.cpp server):
+
+```yaml
+ai:
+  provider: openai-compatible
+  base_url: http://127.0.0.1:11434/v1   # Ollama
+  model: qwen3:32b
+```
+
+Settings saved in the dashboard take precedence over the file (*Reset to config file* removes them); the API key is never sent back to the browser.
+
+**What leaves the machine.** With Claude, your questions and the monitoring data the assistant reads (metric values, alert details, and process lists or log lines if it runs functions) are sent to Anthropic's API. Turn off *functions* to keep it to metrics and alerts, or use a local model to send nothing anywhere. If Claude declines a request, the API retries it on a fallback model in the same call (server-side fallbacks are enabled), and the answer says so.
+
+### MCP server
+
+`/mcp` serves the same read-only tools over the [Model Context Protocol](https://modelcontextprotocol.io/) (Streamable HTTP), so AI clients you already use can query every node through this agent. No model or API key is needed on the agent. Create an API token in *Settings → API tokens*; the token's role applies (viewers and above may run functions).
+
+```sh
+# Claude Code
+claude mcp add --transport http vitals http://parent:19990/mcp --header "Authorization: Bearer <token>"
+```
+
+Clients that only speak stdio (such as Claude Desktop) can use the bridge built into the binary:
+
+```json
+{ "mcpServers": { "vitals": { "command": "vitals", "args": ["mcp", "-url", "http://parent:19990/mcp"], "env": { "VITALS_TOKEN": "<token>" } } } }
+```
+
+Set `ai.mcp.enabled: false` to turn the endpoint off.
 
 ## Collecting more
 
@@ -169,7 +250,7 @@ This downloads Netdata's official static build, checks its SHA-256, and unpacks 
 - Netdata's restart rules: a plugin that exits after collecting is restarted, one that fails before producing anything, or keeps failing, is disabled with its last log lines shown.
 - The environment Netdata gives plugins (`NETDATA_USER_CONFIG_DIR`, `NETDATA_STOCK_CONFIG_DIR`, `NETDATA_LIB_DIR`, `NETDATA_HOST_PREFIX`...). Their state lives in `<data_dir>/netdata`.
 
-**Differences.** Collector jobs cannot be added or edited from the dashboard: edit the `.conf` files and restart the plugin. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d/*.conf` alerts are not imported: write Vitals alerts on the plugin's contexts instead (e.g. `on: mysql.queries`).
+**Differences.** Collector jobs cannot be added or edited from the dashboard: edit the `.conf` files and restart the plugin. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d` alerts for the plugins' charts are loaded too (see [Alerts](#alerts)).
 
 ## Exporting
 
@@ -201,11 +282,16 @@ All endpoints are under `/api/v1`, return JSON, and accept the session cookie or
 | `GET functions?host=`, `GET function?host=&name=&…` | functions |
 | `GET plugins`, `POST plugins/{name}/restart`, `POST plugins/config?id=&cmd=` | external plugins and their collector jobs (`cmd`: `get`, `enable`, `disable`, `restart`, `schema`...) |
 | `GET/POST/DELETE users`, `GET/POST/DELETE tokens`, `GET audit` | administration |
+| `GET ai/status`, `POST ai/chat`, `POST ai/reports` | the assistant; `chat` and `reports` answer with server-sent events (`start`, `thinking`, `text`, `tool_start`, `tool_end`, `notice`, then `done` or `error`) |
+| `GET ai/conversations?kind=`, `GET/DELETE ai/conversations/{id}` | saved conversations and reports |
+| `GET/POST/DELETE ai/settings`, `GET/POST ai/schedules`, `DELETE ai/schedules/{id}`, `POST ai/schedules/{id}/run` | assistant settings (admin) and report schedules (manager) |
+| `POST /mcp` (outside `/api/v1`) | MCP server (JSON-RPC: `initialize`, `tools/list`, `tools/call`, `ping`) |
 | `GET allmetrics`, `GET badge.svg?host=&chart=` or `&alarm=` | Prometheus export, embeddable SVG badges |
 
 ## Security
 
 - With `auth.enabled` (the default) every change needs a signed-in user. Roles: **viewer** (metrics and Functions, which can show process command lines and logs), **manager** (also alerts, silences, notifications, dashboards), **admin** (also users, tokens, nodes). `anonymous_read: false` requires a login to see anything.
+- The AI assistant and MCP tools are read-only. They run functions with the permissions of the person (or token) asking, and reading logs through them is recorded in the audit log. Who may use the assistant is set by `ai.min_role`; conversations are private to their owner.
 - Passwords are stored as PBKDF2-SHA256 hashes; sign-ins are rate limited per IP; sessions use `HttpOnly`, `SameSite=Strict` cookies.
 - Put the dashboard behind TLS (`web.tls_cert`/`tls_key`, or a reverse proxy) when it is reachable beyond a trusted network, and use long random streaming keys.
 - **Running unprivileged.** Vitals runs as root by default so it can read every process's I/O, file descriptors and cgroups. It works as an ordinary user too: those per-process details are then limited to that user's processes, and the logs function needs membership in `systemd-journal` or `adm`.
@@ -230,8 +316,10 @@ internal/ml           anomaly detection
 internal/engine       hosts, charts, ingestion, queries, correlations
 internal/collectors   data collection, Prometheus, services
 internal/plugind      external plugins: Netdata's plugins.d protocol, jobs, functions, virtual nodes
-internal/health       alert expressions, evaluation, log
+internal/health       alert expressions, evaluation, log, Netdata health.d reader
+internal/pattern      simple patterns (Netdata matching rules)
 internal/notify       notification integrations
+internal/ai           AI assistant: tools, Claude and OpenAI-compatible providers, reports, MCP server
 internal/stream       parent/child streaming and function routing
 internal/export       exporting and Prometheus formats
 internal/auth, state  users, sessions, tokens, persisted UI state, audit

@@ -105,6 +105,19 @@ func layoutFor(dir string) layout {
 	return layout{userConfig: root + "/etc/netdata", stockConfig: prefix + "/lib/netdata/conf.d", stockData: prefix + "/share/netdata", netdata: true}
 }
 
+// NetdataConfigDirs returns the user and stock configuration directories of
+// the first Netdata installation found (for example /etc/netdata and
+// /usr/lib/netdata/conf.d), or empty strings.
+func NetdataConfigDirs(c *Config, extra []string) (user, stock string) {
+	for _, d := range c.candidateDirs(extra) {
+		l := layoutFor(d)
+		if l.netdata && (exists(filepath.Join(l.stockConfig, "health.d")) || exists(filepath.Join(l.userConfig, "health.d"))) {
+			return l.userConfig, l.stockConfig
+		}
+	}
+	return "", ""
+}
+
 // candidateDirs lists the plugin directories to search, without duplicates.
 func (c *Config) candidateDirs(extra []string) []string {
 	var dirs []string
