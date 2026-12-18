@@ -222,6 +222,7 @@ func run(cfg *config.Config, cfgPath string) {
 			log.Fatal("stream: api_key is required when destination is set")
 		}
 		sender = stream.NewSender(eng, cfg.Stream.Config, router)
+		sender.Upstream = receiver.OwnerOf
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

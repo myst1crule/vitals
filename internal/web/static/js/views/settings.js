@@ -516,6 +516,8 @@ async function agent(el) {
       ['Memory', l.ram_bytes ? fmtBytes(l.ram_bytes) : '–'], ['Virtualization', [l.virtualization, l.container].filter(x => x && x !== 'none').join(' / ') || 'none'],
       ['Machine GUID', h('code', null, l.guid)], ['Labels', Object.entries(l.labels || {}).map(([k, v]) => k + '=' + v).join(', ') || '–'],
       ['Streaming', stream ? h('span', null, statusPill(stream.status === 'connected' ? 'CLEAR' : 'WARNING'), ' ', stream.status + ' → ' + stream.destination + (stream.error ? ' · ' + stream.error : '')) : 'not streaming to a parent'],
+      ...((stream && (stream.destinations || []).length > 1) ? [['Parents', h('div', null, stream.destinations.map((d, i) => h('div', null,
+        h('span', { class: 'mono' }, `${i + 1}. ${d.url}`), ' ', h('span', { class: 'muted' }, i === stream.current ? d.state : (d.state === 'failed' ? 'failed' + (d.error ? ': ' + d.error : '') : 'standby')))))]] : []),
       ['Accepts children', info.parent ? 'yes' : 'no'],
       ['Prometheus', h('a', { href: 'api/v1/allmetrics?format=prometheus', target: '_blank' }, '/api/v1/allmetrics?format=prometheus')],
     ])),

@@ -106,6 +106,26 @@ stream:
 
 Children send chart definitions, every sample and its anomaly bit over a gzip-compressed HTTP stream. On reconnect the parent reports what it already has and the child replays the gap from its own database (`replay`, default 1h). The parent shows each child as a node with its own alerts, and forwards Functions calls to it. A parent that is itself a child can pass its children further up with `forward_children: true`.
 
+**Failover.** `destination` can list several parents, in order of preference (spaces or commas; `host:port`, a URL, or Netdata's `host:port:SSL`). A child streams to the first that accepts it and moves to the next when the connection fails; while it is on a fallback it checks every `failback` (default 5m, `0s` to stay) whether a preferred parent is back, and returns to it. Whichever parent it lands on gets the missing data replayed. For HTTPS parents with private certificates set `ca_file`, or `tls_skip_verify: true`.
+
+**Parent clusters.** Two or more parents can stream to each other with `forward_children: true`, so each has every node (active-active, like Netdata's parent clusters). Give the children all of them as destinations:
+
+```yaml
+# parent-a (parent-b mirrors it)
+stream:
+  accept_api_keys: ["a-long-random-key"]
+  destination: http://parent-b:19990
+  api_key: a-long-random-key
+  forward_children: true
+
+# children
+stream:
+  destination: parent-a:19990 parent-b:19990
+  api_key: a-long-random-key
+```
+
+Each node is taken from one connection at a time: its own, when it is connected directly, otherwise the parent relaying it. A parent never sends a node back to the parent it receives it from, and when a child moves from one parent to the other the data it replays flows on to the first, so both keep a gap-free history.
+
 ## Alerts
 
 ### Netdata's alerts

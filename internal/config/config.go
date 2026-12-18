@@ -143,6 +143,7 @@ func Default() *Config {
 	c.Health.Dirs = []string{"/etc/vitals/health.d"}
 	c.Statsd.ConfDirs = []string{"/etc/vitals/statsd.d"}
 	c.Stream.Replay = time.Hour
+	c.Stream.Failback = 5 * time.Minute
 	c.AI.Settings = ai.Defaults()
 	return c
 }

@@ -223,10 +223,15 @@ notifications:
 
 stream:
   # Child: send everything to a parent (metrics, ML anomaly bits, metadata).
+  # Several parents, in order of preference, give failover:
+  # "parent1:19990 parent2:19990" (host:port:SSL or https://... for TLS).
   destination: ""             # e.g. http://parent:19990
   api_key: ""
   replay: 1h                  # how far back to fill gaps after a disconnect
   forward_children: false     # a parent that is itself a child: also forward its children
+  failback: 5m                # on a fallback parent, check this often for a preferred one (0s: never)
+  # ca_file: /etc/vitals/parent-ca.pem
+  # tls_skip_verify: false
   # Parent: keys children may use. No node limit.
   accept_api_keys: []
 
