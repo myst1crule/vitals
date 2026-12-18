@@ -488,3 +488,9 @@ The dashboard is plain ES modules in `internal/web/static/js` (no build step), e
 ## Not included (yet)
 
 Linux is the only supported platform for system collection (the agent itself builds anywhere Go does). There is no single sign-on (OIDC/SAML), no Windows or macOS collectors and no native mobile app (the dashboard installs as a web app with push notifications instead); eBPF metrics come from Netdata's ebpf.plugin. Kubernetes is covered through cgroups and Prometheus scraping, without dedicated kube-state collectors.
+
+## License
+
+Vitals is free software under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`). You may use, study, change and share it. If you run a modified version as a service for others, you must offer them its source code too, so improvements stay open.
+
+Third-party code keeps its own license: uPlot (MIT) is vendored in the dashboard, and the Go dependencies are MIT, BSD or Apache-2.0 licensed. Netdata's plugins (GPL-3.0-or-later) are not part of Vitals: the plugin pack downloads them from Netdata's releases when you install it.

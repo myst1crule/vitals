@@ -33,6 +33,8 @@ RUN mkdir -p /opt/vitals && if [ -n "$NETDATA_PLUGINS" ]; then \
     fi
 
 FROM alpine:3.21
+LABEL org.opencontainers.image.title="Vitals" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 ARG NETDATA_PLUGINS=""
 # python.d.plugin needs python3; charts.d.plugin and ioping.plugin need bash.
 RUN apk add --no-cache ca-certificates tzdata && \
