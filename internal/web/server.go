@@ -182,6 +182,12 @@ func (s *Server) Handler() http.Handler {
 		m.HandleFunc("POST /api/v1/stream/function-result", s.Receiver.Result)
 	}
 
+	// Netdata's API, for tools written for Netdata
+	for _, method := range []string{"GET", "POST", "OPTIONS"} {
+		m.Handle(method+" /netdata/", s.NetdataAPI("/netdata"))
+		m.Handle(method+" /host/", s.NetdataAPI(""))
+	}
+
 	sub, _ := fs.Sub(staticFS, "static")
 	files := http.FileServer(http.FS(sub))
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {

@@ -96,6 +96,13 @@ type Config struct {
 	Exporting []export.Config `yaml:"exporting"`
 
 	// Logs configures the log explorer (the "logs" function).
+	// NetdataAPI serves Netdata's agent API at the root of another address,
+	// such as ":19999", for tools that expect a Netdata agent there. It is
+	// always available under /netdata/ on the dashboard port.
+	NetdataAPI struct {
+		Listen string `yaml:"listen"`
+	} `yaml:"netdata_api"`
+
 	Logs struct {
 		// Files are extra log files (globs) to offer, besides the systemd
 		// journal and the usual files under /var/log.
@@ -155,6 +162,9 @@ func (c *Config) applyEnv() {
 	}
 	if v := os.Getenv("VITALS_STREAM_DESTINATION"); v != "" {
 		c.Stream.Destination = v
+	}
+	if v := os.Getenv("VITALS_NETDATA_API_LISTEN"); v != "" {
+		c.NetdataAPI.Listen = v
 	}
 	if v := os.Getenv("VITALS_STREAM_API_KEY"); v != "" {
 		c.Stream.APIKey = v

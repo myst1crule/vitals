@@ -19,6 +19,12 @@ web:
   tls_cert: ""
   tls_key: ""
 
+# Netdata's agent API (/api/v1, /api/v2, /api/v3), for tools written for
+# Netdata. It is always served under /netdata/ on the dashboard port; listen
+# also serves it at the root of its own port, such as Netdata's ":19999".
+netdata_api:
+  listen: ""
+
 auth:
   # With auth enabled, changes (alerts, silences, channels, dashboards, users)
   # need a signed-in user. The first admin password is written to

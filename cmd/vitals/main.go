@@ -371,6 +371,23 @@ func run(cfg *config.Config, cfgPath string) {
 		}
 	}()
 
+	var nds *http.Server
+	if l := cfg.NetdataAPI.Listen; l != "" {
+		nds = &http.Server{Addr: l, Handler: srv.NetdataHandler(), ReadHeaderTimeout: 15 * time.Second}
+		go func() {
+			log.Printf("netdata api: listening on %s", l)
+			var err error
+			if cfg.Web.TLSCert != "" {
+				err = nds.ListenAndServeTLS(cfg.Web.TLSCert, cfg.Web.TLSKey)
+			} else {
+				err = nds.ListenAndServe()
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("netdata api: %v (still served under /netdata/ on %s)", err, cfg.Web.Listen)
+			}
+		}()
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
@@ -379,6 +396,9 @@ func run(cfg *config.Config, cfgPath string) {
 	close(stop)
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	hs.Shutdown(sctx)
+	if nds != nil {
+		nds.Shutdown(sctx)
+	}
 	scancel()
 	runner.Wait()
 	if statsd != nil {

@@ -11,7 +11,9 @@
 #     -e VITALS_HOSTNAME="$(hostname)" vitals
 # Collector configuration for the plugins goes in /opt/vitals/netdata/etc/netdata
 # (mount a directory there). Children can stream to a parent with
-# VITALS_STREAM_DESTINATION and VITALS_STREAM_API_KEY.
+# VITALS_STREAM_DESTINATION and VITALS_STREAM_API_KEY. VITALS_NETDATA_API_LISTEN=:19999
+# serves Netdata's API on Netdata's port (publish it with -p 19999:19999
+# when not using --network=host).
 FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./

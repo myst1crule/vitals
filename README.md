@@ -23,6 +23,7 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
 | Access control | Users with roles (viewer, manager, admin), API tokens, anonymous read-only mode, audit log of every change. |
 | Netdata collectors | Netdata's own plugins (go.d with its 100+ modules, python.d, charts.d, ebpf, systemd-journal, network-viewer, custom `*.plugin`) run unmodified, with their functions, virtual nodes and collector jobs. See [Netdata collectors](#netdata-collectors). |
+| Netdata API | Netdata's agent API (`/api/v1`, `/api/v2`, `/api/v3`), so scripts, Home Assistant's Netdata integration, Nagios/Zabbix checks, badges and Prometheus scrapes written for Netdata work unchanged. See [Netdata API](#netdata-api). |
 | Integrations | Prometheus scraping and `/allmetrics` endpoint, exporting to Graphite, OpenTSDB, InfluxDB, JSON, Prometheus remote write, AWS Kinesis, Google Cloud Pub/Sub and MongoDB. |
 
 <p>
@@ -356,7 +357,7 @@ exporting:
 
 Every exporter also takes `prefix`, `hosts` and `charts` (patterns), `data_source` (`average`, `sum` or `as-collected`), `send_labels`, `buffer_on_failures` (samples of this many failed cycles are kept and sent with the next; default 10) and `timeout`. The *Agent* settings page shows each exporter's samples sent, buffered and dropped, and its last error.
 
-`GET /api/v1/allmetrics?format=prometheus` exposes the latest values of every node in Prometheus format (`format=json` and `format=shell` also work).
+`GET /api/v1/allmetrics?format=prometheus` exposes the latest values of every node in Prometheus format (`format=json` and `format=shell` also work). Netdata's own form, `/netdata/api/v1/allmetrics?format=prometheus_all_hosts`, works too (see [Netdata API](#netdata-api)).
 
 ## HTTP API
 
@@ -380,6 +381,33 @@ All endpoints are under `/api/v1`, return JSON, and accept the session cookie or
 | `GET/POST/DELETE ai/settings`, `GET/POST ai/schedules`, `DELETE ai/schedules/{id}`, `POST ai/schedules/{id}/run` | assistant settings (admin) and report schedules (manager) |
 | `POST /mcp` (outside `/api/v1`) | MCP server (JSON-RPC: `initialize`, `tools/list`, `tools/call`, `ping`) |
 | `GET allmetrics`, `GET badge.svg?host=&chart=` or `&alarm=` | Prometheus export, embeddable SVG badges |
+
+## Netdata API
+
+Tools written for Netdata talk to Vitals through a copy of Netdata's agent API. It is always served under `/netdata/` on the dashboard port (`http://vitals:19990/netdata/api/v1/info`). To serve it where those tools expect Netdata, at the root of its own port, set:
+
+```yaml
+netdata_api:
+  listen: ":19999"   # or VITALS_NETDATA_API_LISTEN=:19999
+```
+
+Nodes streamed to the agent are reached the way Netdata does it, with a `/host/<hostname or guid>/` prefix: `/host/db1/api/v1/data?chart=system.cpu`.
+
+| Endpoint | Notes |
+|---|---|
+| `v1/info`, `charts`, `chart`, `contexts`, `context` | as Netdata describes them |
+| `v1/data` | `after`/`before` (values under 3 years are relative, as in Netdata), `points`, `gtime`, `group` (`average`, `min`, `max`, `sum`, `median`, `percentile95`, `trimmed-mean`, `stddev`, `cv`, `ses`, `des`, `incremental_sum`, `countif` with `group_options`...), `dimensions` (patterns), `tier`, `options` (`jsonwrap`, `flip`, `percentage`, `abs`, `null2zero`, `nonzero`, `min2max`, `seconds`, `ms`, `objectrows`, `match-ids`, `match-names`, `anomaly-bit`) and `format` (`json`, `jsonp`, `csv`, `tsv`, `csvjsonarray`, `ssv`, `ssvcomma`, `array`, `html`, `markdown`, `datatable`, `datasource`) |
+| `v1/allmetrics` | `format=prometheus`, `prometheus_all_hosts`, `json`, `shell`; `prefix`, `timestamps=no` |
+| `v1/alarms`, `alarms_values`, `alarm_log`, `alarm_count`, `alarm_variables` | alert state and history |
+| `v1/badge.svg` | the same badges as Vitals' own |
+| `v1/functions`, `v1/function?function=processes` | functions, with tables in Netdata's format (viewer role) |
+| `v1/weights`, `metric_correlations` | `method=ks2`, `volume`, `anomaly-rate` or `value` |
+| `v1/manage/health` | `cmd=RESET`, `SILENCE ALL`, `DISABLE ALL`, `SILENCE`, `DISABLE` (with `alarm`, `template`, `context`, `host`) and `LIST`. Needs the manager role: send an API token as `X-Auth-Token` or `Authorization: Bearer`. These become Vitals silences named "netdata-api: ..."; `DISABLE` mutes notifications like `SILENCE` (alerts keep being evaluated), and `RESET` removes only the silences made here. |
+| `v1/registry`, `aclk`, `ml_info` | answered so that Netdata's dashboard code starts |
+| `v2/info`, `versions`, `nodes`, `node_instances`, `contexts`, `q`, `alerts`, `alert_transitions`, `functions`, `function`, `weights`, `badge.svg` | Netdata 2.x's API (also as `/api/v3/...`) |
+| `v2/data` | `contexts`/`scope_contexts`, `nodes`/`scope_nodes`, `instances`, `dimensions`, `group_by` (`dimension`, `node`, `instance`), `aggregation`, `time_group`, in Netdata's `json2` format or any of the v1 formats |
+
+Reads follow `auth.anonymous_read`, like the dashboard. Netdata Cloud features (claiming, ACLK) are not emulated.
 
 ## Security
 
