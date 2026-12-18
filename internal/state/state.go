@@ -60,12 +60,13 @@ type AuditEntry struct {
 }
 
 type data struct {
-	Channels   []notify.Channel `json:"channels"`
-	Silences   []health.Silence `json:"silences"`
-	Alerts     []*health.Def    `json:"alerts"`
-	Dashboards []Dashboard      `json:"dashboards"`
-	Users      []User           `json:"users"`
-	Tokens     []Token          `json:"tokens"`
+	Channels   []notify.Channel    `json:"channels"`
+	Silences   []health.Silence    `json:"silences"`
+	Alerts     []*health.Def       `json:"alerts"`
+	Dashboards []Dashboard         `json:"dashboards"`
+	Users      []User              `json:"users"`
+	Tokens     []Token             `json:"tokens"`
+	Push       []notify.PushDevice `json:"push_devices,omitempty"`
 	// Extra holds settings other packages own (e.g. "ai", "ai_reports").
 	Extra map[string]json.RawMessage `json:"extra,omitempty"`
 }
@@ -426,6 +427,46 @@ func (s *Store) DeleteToken(id string) error {
 		}
 	}
 	s.d.Tokens = out
+	return s.save()
+}
+
+// ---- push devices ----
+
+// PushDevices returns the devices subscribed to push notifications.
+func (s *Store) PushDevices() []notify.PushDevice {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]notify.PushDevice(nil), s.d.Push...)
+}
+
+// PutPushDevice adds or replaces a device (by ID).
+func (s *Store) PutPushDevice(d notify.PushDevice) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.ID == "" {
+		d.ID = NewID()
+	}
+	for i := range s.d.Push {
+		if s.d.Push[i].ID == d.ID {
+			s.d.Push[i] = d
+			return s.save()
+		}
+	}
+	s.d.Push = append(s.d.Push, d)
+	return s.save()
+}
+
+// DeletePushDevice removes a device.
+func (s *Store) DeletePushDevice(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.d.Push[:0]
+	for _, d := range s.d.Push {
+		if d.ID != id {
+			out = append(out, d)
+		}
+	}
+	s.d.Push = out
 	return s.save()
 }
 

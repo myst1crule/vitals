@@ -69,7 +69,8 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 .hidden { display: none !important; }
 
 /* ---------- shell ---------- */
-.shell { display: grid; grid-template-columns: 208px 1fr; grid-template-rows: 52px 1fr; height: 100vh; }
+.shell { display: grid; grid-template-columns: 208px 1fr; grid-template-rows: 52px 1fr; height: 100vh; height: 100dvh; }
+.shell > * { min-width: 0; }
 .topbar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px; background: var(--surface-1); border-bottom: 1px solid var(--border); z-index: 20; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 15px; width: 182px; letter-spacing: -0.01em; }
 .brand svg { width: 24px; height: 24px; }
@@ -117,7 +118,8 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .seg button { border: 0; background: var(--surface-1); height: 28px; padding: 0 10px; cursor: pointer; color: var(--text-secondary); font-weight: 500; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-soft); color: var(--accent-text); }
-.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 14px; overflow-x: auto; scrollbar-width: none; }
+.tabs button { white-space: nowrap; flex: none; }
 .tabs button { border: 0; background: none; padding: 8px 12px; cursor: pointer; color: var(--text-secondary); font-weight: 550; border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs button.on { color: var(--text-primary); border-bottom-color: var(--accent); }
 .tabs button .count { font-size: 11px; margin-left: 4px; color: var(--text-tertiary); }
@@ -510,4 +512,17 @@ table.fields td:last-child { width: 1%; }
   .ai-chat { height: auto; border: 0; box-shadow: none; }
   .ai-thread { overflow: visible; padding: 0; }
   body { background: #fff; color: #000; }
+}
+.push-row { flex-wrap: wrap; row-gap: 10px; }
+.push-row .push-text { flex: 1 1 240px; }
+.push-state svg { width: 18px; height: 18px; flex: none; color: var(--good-text); }
+/* phones: a compact top bar that fits the screen */
+@media (max-width: 760px) {
+  .topbar { gap: 6px; padding: 0 8px; padding-top: env(safe-area-inset-top); }
+  .topbar .top-label, .topbar .live { font-size: 0; gap: 0; }
+  .topbar .top-label { display: none; }
+  .scope-btn { min-width: 0; max-width: 38vw; }
+  .scope-btn > .row { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+  .badge-alerts { white-space: nowrap; }
+  .main { padding-bottom: env(safe-area-inset-bottom); }
 }

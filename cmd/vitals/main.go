@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"vitals/internal/stream"
 	"vitals/internal/sysinfo"
 	"vitals/internal/web"
+	"vitals/internal/webpush"
 )
 
 func main() {
@@ -160,7 +162,8 @@ func run(cfg *config.Config, cfgPath string) {
 
 	var srv *web.Server
 	disp := notify.New(func() []notify.Channel { return srv.AllChannels() }, cfg.Web.PublicURL)
-	hl := health.New(eng, filepath.Join(cfg.DataDir, "health"), disp, st.Silences)
+	pusher := newPusher(cfg, st, au, disp)
+	hl := health.New(eng, filepath.Join(cfg.DataDir, "health"), notify.Notifiers{disp, pusher}, st.Silences)
 	ndReported := false
 	reloadAlerts := func() {
 		var defs, ndDefs []*health.Def
@@ -339,7 +342,7 @@ func run(cfg *config.Config, cfgPath string) {
 	}
 
 	srv = &web.Server{E: eng, Health: hl, Notify: disp, State: st, Auth: au, Router: router, Receiver: receiver, Sender: sender,
-		Runner: runner, Plugins: plugins, Exporters: exporters, Cfg: cfg, CfgChannels: cfg.Notifications.Channels, ReloadAlerts: reloadAlerts, Started: time.Now()}
+		Runner: runner, Plugins: plugins, Exporters: exporters, Cfg: cfg, CfgChannels: cfg.Notifications.Channels, ReloadAlerts: reloadAlerts, Started: time.Now(), Push: pusher}
 
 	// AI assistant, scheduled reports and the MCP server
 	tools := ai.NewToolbox(eng, hl)
@@ -408,4 +411,42 @@ func run(cfg *config.Config, cfgPath string) {
 	eng.SaveMeta(true)
 	store.Close()
 	log.Print("bye")
+}
+
+// newPusher sets up push notifications with the agent's VAPID keys,
+// created on first start and kept in the state.
+func newPusher(cfg *config.Config, st *state.Store, au *auth.Auth, disp *notify.Dispatcher) *notify.Pusher {
+	var keys webpush.Keys
+	if raw := st.Extra("webpush"); len(raw) > 0 {
+		json.Unmarshal(raw, &keys)
+	}
+	if !keys.Valid() {
+		k, err := webpush.GenerateKeys()
+		if err != nil {
+			log.Printf("push: %v", err)
+			return nil
+		}
+		keys = k
+		if err := st.PutExtra("webpush", keys); err != nil {
+			log.Printf("push: saving keys: %v", err)
+		}
+	}
+	subject := cfg.Push.Subject
+	if subject == "" {
+		if strings.HasPrefix(cfg.Web.PublicURL, "https://") {
+			subject = cfg.Web.PublicURL
+		} else {
+			h, _ := os.Hostname()
+			subject = "mailto:vitals@" + h
+		}
+	}
+	p := notify.NewPusher(st, keys, subject, disp)
+	p.Allowed = func(user string) bool {
+		if !au.Enabled {
+			return true
+		}
+		u, ok := st.User(user)
+		return ok && !u.Disabled
+	}
+	return p
 }

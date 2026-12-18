@@ -1,4 +1,4 @@
-// Settings: notification channels, users, API tokens, audit log, plugins and collector jobs, agent status, account.
+// Settings: notification channels, push notifications, users, API tokens, audit log, plugins and collector jobs, agent status, account.
 
 import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce, clear } from '../util.js';
 import { S, can, VIEWER, MANAGER, ADMIN, nodeName } from '../state.js';
@@ -6,6 +6,7 @@ import { jsonForm } from '../jsonform.js';
 
 const TABS = [
   ['notifications', 'Notifications', MANAGER],
+  ['push', 'Push notifications', VIEWER],
   ['users', 'Users', ADMIN],
   ['tokens', 'API tokens', ADMIN],
   ['audit', 'Audit log', ADMIN],
@@ -24,7 +25,7 @@ export default function settingsView(root, params) {
   const show = () => {
     tabs.replaceChildren(...avail.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', onclick: () => { location.hash = '#/settings/' + k; } }, l)));
     body.replaceChildren();
-    ({ notifications, users, tokens, audit, plugins, ai: aiSettings, agent, account })[tab](body);
+    ({ notifications, push: pushSettings, users, tokens, audit, plugins, ai: aiSettings, agent, account })[tab](body);
   };
   show();
   return { update(p) { const t = avail.find(x => x[0] === p[0]) ? p[0] : avail[0][0]; if (t !== tab) { tab = t; show(); } return true; } };
@@ -194,6 +195,146 @@ async function notifications(el) {
 
   load();
   loadHist();
+}
+
+// ---------------- push notifications ----------------
+
+const b64Bytes = s => {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(s + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+};
+const sameKey = (a, b) => {
+  if (!a || !b) return false;
+  const x = new Uint8Array(a);
+  return x.length === b.length && x.every((v, i) => v === b[i]);
+};
+const PUSH_ALERTS = [['all', 'All alerts'], ['critical', 'Critical only'], ['off', 'Paused']];
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), ms))]);
+
+async function pushSettings(el) {
+  const here = h('div', { class: 'card panel mb' });
+  const listBox = h('div', { class: 'card mb' });
+  const allBox = h('label', { class: 'check' });
+  el.append(
+    h('div', { class: 'muted mb' }, 'Alerts on your phone and computer, sent by this agent through the browser\'s own push service. No app store app or cloud account is involved; each person chooses what reaches their devices.'),
+    here, h('div', { class: 'row mb' }, h('h3', { style: { margin: 0 } }, 'Devices'), h('span', { class: 'grow' }), allBox), listBox);
+  let st, showAll = false;
+  const secure = window.isSecureContext;
+  const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  let reg = null, sub = null;
+
+  async function load() {
+    try { st = await api('push' + (showAll ? '?all=1' : '')); } catch (e) { here.replaceChildren(h('div', { class: 'empty' }, e.message)); return; }
+    if (!st.available) { here.replaceChildren(h('div', { class: 'empty' }, 'Push notifications are not available on this agent.')); return; }
+    if (supported && secure && !reg) {
+      try {
+        reg = (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register('sw.js'));
+        reg = await withTimeout(navigator.serviceWorker.ready, 5000);
+      } catch (e) { reg = null; }
+    }
+    sub = null;
+    if (reg) { try { sub = await reg.pushManager.getSubscription(); } catch (e) {} }
+    drawHere();
+    drawList();
+  }
+
+  const thisDevice = () => sub && st.devices.find(d => d.endpoint === sub.endpoint && d.user === S.me.user);
+
+  function drawHere() {
+    const key = b64Bytes(st.public_key);
+    const note = (text, cls) => h('div', { class: 'notice' + (cls ? ' ' + cls : '') }, text);
+    let body;
+    if (!secure) {
+      body = note('Push notifications need HTTPS. Open the dashboard over https:// (set web.tls_cert and web.tls_key, or put it behind a reverse proxy with TLS). http://localhost also works, for trying it out.');
+    } else if (!supported && ios && !standalone) {
+      body = note('On iPhone and iPad (iOS 16.4 or later): tap Share, then "Add to Home Screen", open Vitals from the Home Screen and come back to this page.');
+    } else if (!supported) {
+      body = note('This browser does not support push notifications.');
+    } else if (Notification.permission === 'denied') {
+      body = note('Notifications are blocked for this site. Allow them in the browser\'s site settings, then reload this page.', 'err');
+    } else if (!reg) {
+      body = note('The service worker could not start, so push notifications cannot be received here.', 'err');
+    } else {
+      const dev = thisDevice();
+      if (dev && sameKey(sub.options.applicationServerKey, key)) {
+        body = h('div', { class: 'row push-row push-state' }, icon('check'), h('span', { class: 'push-text' }, 'Notifications are on for this device (', h('b', null, dev.name), ').'),
+          h('button', { class: 'btn', onclick: () => test(dev) }, 'Send test'),
+          h('button', { class: 'btn ghost danger', onclick: () => disable(dev) }, 'Turn off here'));
+      } else {
+        body = h('div', { class: 'row push-row' }, h('span', { class: 'push-text' }, 'Get alerts on this device, even when the dashboard is closed.'),
+          h('button', { class: 'btn primary', onclick: enable }, icon('alerts'), 'Enable on this device'));
+      }
+    }
+    here.replaceChildren(h('h2', null, 'This device'), body,
+      h('div', { class: 'faint mt' }, ios ? 'Tip: keep Vitals on your Home Screen; iOS delivers notifications to Home Screen apps only.'
+        : 'Tip: install the dashboard as an app (Install in the browser\'s menu, or Add to Home Screen on Android) to get its own icon and window.'));
+  }
+
+  async function enable() {
+    try {
+      const key = b64Bytes(st.public_key);
+      if ((await Notification.requestPermission()) !== 'granted') { toast('Notifications were not allowed', true); drawHere(); return; }
+      if (sub && !sameKey(sub.options.applicationServerKey, key)) { await sub.unsubscribe(); sub = null; }
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      await api('push/devices', { method: 'POST', body: sub.toJSON() });
+      toast('Push notifications are on for this device');
+    } catch (e) { toast(e.message, true); }
+    load();
+  }
+
+  async function disable(dev) {
+    try {
+      await api('push/devices/' + dev.id, { method: 'DELETE' });
+      if (sub && sub.endpoint === dev.endpoint) { await sub.unsubscribe(); sub = null; }
+      toast('Push notifications are off for this device');
+    } catch (e) { toast(e.message, true); }
+    load();
+  }
+
+  async function test(dev) {
+    try { await api(`push/devices/${dev.id}/test`, { method: 'POST', body: {} }); toast('Test notification sent to ' + dev.name); }
+    catch (e) { toast(e.message, true); }
+    load();
+  }
+
+  async function save(dev, change) {
+    try { await api('push/devices', { method: 'POST', body: { id: dev.id, ...change } }); } catch (e) { toast(e.message, true); }
+    load();
+  }
+
+  function edit(dev) {
+    const name = h('input', { type: 'text', value: dev.name });
+    const alerts = h('select', null, PUSH_ALERTS.map(([v, l]) => h('option', { value: v, selected: v === dev.alerts }, l)));
+    const hosts = h('input', { type: 'text', value: dev.hosts || '', placeholder: '*' });
+    modal('Edit ' + dev.name, h('div', { class: 'form-grid' },
+      h('label', { class: 'field' }, 'Name', name),
+      h('label', { class: 'field' }, 'Send', alerts, h('span', { class: 'hint' }, 'Critical only: critical alerts and their recoveries')),
+      h('label', { class: 'field' }, 'Nodes', hosts, h('span', { class: 'hint' }, 'hostname patterns, e.g. db* !db-test'))),
+    [{ label: 'Cancel', value: null }, { label: 'Save', cls: 'primary', action: async () => { await save(dev, { name: name.value, alerts: alerts.value, hosts: hosts.value }); return true; } }]);
+  }
+
+  function drawList() {
+    if (can(ADMIN)) {
+      allBox.replaceChildren(h('input', { type: 'checkbox', checked: showAll, onchange: e => { showAll = e.target.checked; load(); } }), 'Everyone\'s devices');
+    }
+    const mine = thisDevice();
+    listBox.replaceChildren(table(['Device', 'Send', 'Nodes', 'Last delivered', ''], st.devices.map(d => h('tr', null,
+      h('td', null, h('b', null, d.name), mine && mine.id === d.id ? h('span', { class: 'pill', style: { marginLeft: '6px' } }, 'this device') : null,
+        h('div', { class: 'faint' }, (showAll ? d.user + ' · ' : '') + d.service),
+        d.last_error ? h('div', { style: { color: 'var(--critical-text)' } }, d.last_error) : null),
+      h('td', null, h('select', { onchange: e => save(d, { alerts: e.target.value }) }, PUSH_ALERTS.map(([v, l]) => h('option', { value: v, selected: v === d.alerts }, l)))),
+      h('td', { class: 'mono' }, d.hosts || 'all'),
+      h('td', { class: 'nowrap' }, fmtAgo(d.last_sent)),
+      h('td', { class: 'nowrap' },
+        h('button', { class: 'btn sm ghost', onclick: () => test(d) }, 'Send test'),
+        h('button', { class: 'btn sm ghost', title: 'Edit', onclick: () => edit(d) }, icon('edit')),
+        h('button', { class: 'btn sm ghost danger', title: 'Remove', onclick: async () => { if (await confirmDialog('Remove ' + d.name + '?', 'This device stops receiving alerts.', 'Remove')) disable(d); } }, icon('trash'))))),
+    h('div', null, h('b', null, 'No devices yet'), h('div', null, 'Enable notifications above on each phone or computer that should receive alerts.'))));
+  }
+
+  load();
 }
 
 // ---------------- users ----------------

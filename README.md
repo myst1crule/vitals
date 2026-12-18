@@ -18,6 +18,7 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Alerts | **Netdata's own health.d alerts** (all 1,180 of them, read from a Netdata install), 21 Vitals stock alerts, and your own, created and **tested from the UI**, or in YAML or Netdata's format. Netdata expressions, lookups, label filters, hysteresis, flap damping, repeats. |
 | Silencing | Silencing rules by alert, node, context and severity, with time windows. |
 | Notifications | Webhook, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie, Splunk On-Call, Splunk HEC, ServiceNow, Alertmanager, Alerta, Dynatrace, ilert, SIGNL4, Amazon SNS, Kafka, ntfy, Gotify, Pushover, Pushbullet, Prowl, Mattermost, Rocket.Chat, Google Chat, Flock, Matrix, IRC, syslog, SMS (Twilio, MessageBird, Kavenegar, SMSEagle, smstools3), email (SMTP) and custom scripts. All of them, any number of channels, with routing filters. |
+| Mobile push | Install the dashboard as an app on a phone, tablet or desktop and get alerts as push notifications, with no app store and no relay service in between. Per device: all alerts, critical only or paused, and which nodes. See [Mobile push](#mobile-push). |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
 | Multi-node views | Every chart can aggregate any set of nodes, grouped by dimension, node or instance. |
 | Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
@@ -211,6 +212,31 @@ Add channels in *Settings → Notifications* or in `vitals.yaml`. Each channel c
 
 Netdata's HipChat and Fleep methods are not offered: both services have shut down.
 
+## Mobile push
+
+The dashboard installs as an app (Android, iPhone and iPad, desktop Chrome, Edge, Firefox and Safari) and sends alerts to it as push notifications. Vitals talks to the browser vendors' push services directly with the open Web Push standard, so there is nothing to register, no API key and no Vitals service in the middle; notifications are encrypted end to end, and the push service only sees a sealed blob.
+
+1. Open the dashboard over **HTTPS** (browsers only allow push on secure pages; `http://localhost` also works for testing).
+2. On an **iPhone or iPad** (iOS 16.4 or later), first add the dashboard to the Home Screen with *Share → Add to Home Screen* and open it from there. Android and desktop browsers can push from a normal tab, and also offer *Install app*.
+3. Go to *Settings → Push notifications* and press *Enable on this device*. *Send test* checks the whole path.
+
+Each user manages their own devices. Per device you choose what it gets: **All alerts**, **Critical only** (a node going to or leaving critical) or **Paused**, and optionally which nodes (`db* !db-test`). Critical alerts are sent with high urgency and stay on screen until dismissed; tapping a notification opens the alert in the dashboard. Deliveries appear in the notification history next to the other channels, and devices whose subscription has expired are removed on their own.
+
+```yaml
+push:
+  # Contact for the push services, sent with every push (VAPID "sub"): a
+  # mailto: address or an https: URL. Default: web.public_url when it is
+  # https, else mailto:vitals@<hostname>.
+  subject: "mailto:ops@example.com"
+  # Push services devices may register with. Empty means the default list:
+  # Google (Chrome, Samsung Internet, Opera and other Chromium browsers),
+  # Mozilla (Firefox), Apple (Safari) and Microsoft (Edge on Windows).
+  # "*" allows any https endpoint.
+  services: []
+```
+
+The keys that identify this agent to the push services (VAPID) are created on first start and kept in the state file; agents with different state files have different keys, so devices subscribe to each one separately.
+
 ## Machine learning
 
 For each dimension Vitals trains a small k-means model (k=2) on six features (the value's differences, smoothed, with lagged copies) over the last `train_window` (6h by default) and retrains hourly. A sample is flagged anomalous when its distance to the nearest cluster centre reaches `threshold` (0.99) of the range of distances seen in training, i.e. it looks unlike almost anything in the recent history. Anomaly bits are stored with the samples, so anomaly rates are available at every tier and for every past window. Isolated flags are normal; real incidents show up as many metrics turning anomalous together, which the node anomaly rate and the advisor surface. Models train from the stored history, so they resume right after a restart. Set `ml.enabled: false` to turn it off.
@@ -372,6 +398,7 @@ All endpoints are under `/api/v1`, return JSON, and accept the session cookie or
 | `POST correlate`, `GET anomalies?hosts=&after=&before=` | correlations, anomaly advisor |
 | `GET alerts`, `GET alerts/log`, `GET/POST/DELETE alerts/config`, `POST alerts/test`, `GET/POST/DELETE alerts/silences` | health |
 | `GET notifications/types`, `GET/POST/DELETE notifications/channels`, `POST notifications/channels/{id}/test`, `GET notifications/history` | notifications |
+| `GET push`, `POST push/devices`, `DELETE push/devices/{id}`, `POST push/devices/{id}/test` | push: the agent's public key and your devices (`?all=1` lists everyone's, for admins); `POST push/devices` takes the browser's `PushSubscription` JSON plus `name`, `alerts` (`all`, `critical`, `off`) and `hosts` |
 | `GET/POST/DELETE dashboards` | custom dashboards |
 | `GET functions?host=`, `GET function?host=&name=&…` | functions |
 | `GET plugins`, `POST plugins/{name}/restart`, `POST plugins/config?id=&cmd=` | external plugins and their collector jobs (`cmd`: `get`, `enable`, `disable`, `restart`, `schema`...) |
@@ -460,4 +487,4 @@ The dashboard is plain ES modules in `internal/web/static/js` (no build step), e
 
 ## Not included (yet)
 
-Linux is the only supported platform for system collection (the agent itself builds anywhere Go does). There is no single sign-on (OIDC/SAML), no Windows or macOS collectors and no mobile app; eBPF metrics come from Netdata's ebpf.plugin. Kubernetes is covered through cgroups and Prometheus scraping, without dedicated kube-state collectors.
+Linux is the only supported platform for system collection (the agent itself builds anywhere Go does). There is no single sign-on (OIDC/SAML), no Windows or macOS collectors and no native mobile app (the dashboard installs as a web app with push notifications instead); eBPF metrics come from Netdata's ebpf.plugin. Kubernetes is covered through cgroups and Prometheus scraping, without dedicated kube-state collectors.

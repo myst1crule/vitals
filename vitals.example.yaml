@@ -25,6 +25,16 @@ web:
 netdata_api:
   listen: ""
 
+# Alerts as push notifications on phones, tablets and desktops (Settings ->
+# Push notifications; needs HTTPS). subject is the contact sent to the push
+# services: a mailto: address or an https: URL (default: web.public_url when
+# it is https, else mailto:vitals@<hostname>). services limits which push
+# services devices may register with; empty means Google, Mozilla, Apple and
+# Microsoft, "*" allows any https endpoint.
+push:
+  subject: ""
+  services: []
+
 auth:
   # With auth enabled, changes (alerts, silences, channels, dashboards, users)
   # need a signed-in user. The first admin password is written to

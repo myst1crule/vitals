@@ -40,7 +40,18 @@ let shell = null;
 
 // ---------------- boot & auth ----------------
 
+// The service worker shows pushed alert notifications; a tapped one opens
+// its alert here.
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('service worker:', e));
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data && e.data.type === 'open' && typeof e.data.url === 'string' && e.data.url.startsWith(location.origin)) location.href = e.data.url;
+  });
+}
+
 async function boot() {
+  registerServiceWorker();
   setUnauthorizedHandler(() => { if (S.me.level < 1) showLogin(); else loginModal(); });
   try {
     S.me = await api('auth/me', { noAuthPrompt: true });
@@ -161,10 +172,11 @@ function renderTop() {
     const fmt = ts => new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
     label = fmt(t.after) + ' → ' + fmt(t.before);
   }
-  timeBtn.replaceChildren(icon('clock'), label, icon('down'));
+  timeBtn.replaceChildren(icon('clock'), h('span', { class: 'top-label' }, label), icon('down'));
+  timeBtn.title = label;
   liveEl.replaceChildren(h('span', { class: 'live' + (S.paused ? ' paused' : '') }, S.paused ? 'Paused' : 'Live'), icon(S.paused ? 'play' : 'pause'));
   themeBtn.replaceChildren(icon(document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon'));
-  userBtn.replaceChildren(icon('user'), S.me.user || (S.me.auth_enabled ? 'Sign in' : 'admin'));
+  userBtn.replaceChildren(icon('user'), h('span', { class: 'top-label' }, S.me.user || (S.me.auth_enabled ? 'Sign in' : 'admin')));
 }
 
 function scopeMenu(anchor) {
@@ -275,9 +287,9 @@ async function pollStatus() {
     S.alertCounts = { warning: w, critical: c };
     const b = shell.alertBadge;
     b.replaceChildren(...[
-      c ? h('span', { class: 'pill st-critical' }, icon('crit', 'ico'), c + ' critical') : null,
-      w ? h('span', { class: 'pill st-warning' }, icon('warn', 'ico'), w + ' warning') : null,
-      !c && !w ? h('span', { class: 'pill st-clear' }, icon('ok', 'ico'), 'No alerts') : null].filter(Boolean));
+      c ? h('span', { class: 'pill st-critical' }, icon('crit', 'ico'), String(c), h('span', { class: 'top-label' }, ' critical')) : null,
+      w ? h('span', { class: 'pill st-warning' }, icon('warn', 'ico'), String(w), h('span', { class: 'top-label' }, ' warning')) : null,
+      !c && !w ? h('span', { class: 'pill st-clear' }, icon('ok', 'ico'), h('span', { class: 'top-label' }, 'No alerts')) : null].filter(Boolean));
     const cnt = ROUTES.find(r => r.path === 'alerts').count;
     cnt.textContent = c + w;
     cnt.className = 'count pill ' + (c ? 'st-critical' : 'st-warning') + (c + w ? '' : ' hidden');

@@ -99,6 +99,13 @@ type Config struct {
 	// NetdataAPI serves Netdata's agent API at the root of another address,
 	// such as ":19999", for tools that expect a Netdata agent there. It is
 	// always available under /netdata/ on the dashboard port.
+	Push struct {
+		// Subject is the mailto: or https: contact given to push services.
+		Subject string `yaml:"subject"`
+		// Services are the push service hosts devices may subscribe with
+		// ("*.example.com" matches subdomains, "*" any host).
+		Services []string `yaml:"services"`
+	} `yaml:"push"`
 	NetdataAPI struct {
 		Listen string `yaml:"listen"`
 	} `yaml:"netdata_api"`

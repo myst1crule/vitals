@@ -3,7 +3,9 @@ package web
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +59,7 @@ type Server struct {
 	AI           *ai.Assistant
 	Reports      *ai.Scheduler
 	MCP          *ai.MCPServer
+	Push         *notify.Pusher
 
 	mux *http.ServeMux
 }
@@ -127,6 +130,10 @@ func (s *Server) Handler() http.Handler {
 	s.api("POST /api/v1/notifications/channels", M, s.putChannel)
 	s.api("DELETE /api/v1/notifications/channels/{id}", M, s.deleteChannel)
 	s.api("POST /api/v1/notifications/channels/{id}/test", M, s.testChannel)
+	s.api("GET /api/v1/push", V, s.pushStatus)
+	s.api("POST /api/v1/push/devices", V, s.putPushDevice)
+	s.api("DELETE /api/v1/push/devices/{id}", V, s.deletePushDevice)
+	s.api("POST /api/v1/push/devices/{id}/test", V, s.testPushDevice)
 	s.api("GET /api/v1/notifications/history", M, func(http.ResponseWriter, *http.Request, auth.Identity) (any, error) { return s.Notify.History(), nil })
 
 	// dashboards
@@ -190,15 +197,29 @@ func (s *Server) Handler() http.Handler {
 
 	sub, _ := fs.Sub(staticFS, "static")
 	files := http.FileServer(http.FS(sub))
+	etag := `"` + staticVersion(sub) + `"`
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-			w.Header().Set("Cache-Control", "no-cache")
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=300")
-		}
+		// browsers revalidate every file, so an upgraded agent never runs
+		// with a mix of old and new modules; unchanged files answer 304
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", etag)
 		files.ServeHTTP(w, r)
 	})
 	return countRequests(securityHeaders(m))
+}
+
+// staticVersion hashes the embedded dashboard files.
+func staticVersion(fsys fs.FS) string {
+	h := sha256.New()
+	fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := fs.ReadFile(fsys, p)
+			h.Write([]byte(p))
+			h.Write(b)
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:20]
 }
 
 func securityHeaders(h http.Handler) http.Handler {
