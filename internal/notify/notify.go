@@ -103,6 +103,7 @@ type Dispatcher struct {
 
 	mu      sync.Mutex
 	history []Delivery
+	aws     awsCache
 }
 
 // New creates a dispatcher. channels returns the current channel list.
@@ -554,6 +555,9 @@ func (d *Dispatcher) Send(c Channel, ev health.Event) error {
 			return fmt.Errorf("%v: %s", err, trunc(string(out), 200))
 		}
 		return nil
+	}
+	if ok, err := d.sendMore(c, ev); ok {
+		return err
 	}
 	return fmt.Errorf("unknown channel type %q", c.Type)
 }

@@ -168,7 +168,10 @@ notifications:
   # from Settings → Notifications. All types are available:
   # webhook, slack, discord, teams, telegram, pagerduty, opsgenie, splunk-oncall,
   # alertmanager, ntfy, gotify, pushover, mattermost, rocketchat, googlechat,
-  # matrix, twilio, email, exec (config file only).
+  # matrix, twilio, email, alerta, awssns, dynatrace, flock, ilert, irc, kafka,
+  # kavenegar, messagebird, prowl, pushbullet, servicenow, signl4, smseagle,
+  # splunk, syslog, exec and smstools3 (these two: config file only).
+  # The settings of each type are listed in the UI and in the README.
   channels: []
   #  - name: ops-slack
   #    type: slack
@@ -199,6 +202,24 @@ notifications:
   #    enabled: true
   #    settings:
   #      command: /usr/local/bin/on-alert.sh   # event JSON on stdin, ALERT_* env vars
+  #  - name: sns
+  #    type: awssns
+  #    enabled: true
+  #    settings:
+  #      topic_arn: arn:aws:sns:us-east-1:123456789012:alerts
+  #      # no keys: AWS_* environment, ~/.aws/credentials, or the instance/task role
+  #  - name: syslog
+  #    type: syslog
+  #    enabled: true
+  #    settings:
+  #      targets: "daemon.warning@loghost:514/vitals"   # [[facility.level][@host[:port]]/]prefix
+  #  - name: irc
+  #    type: irc
+  #    enabled: true
+  #    severities: [critical]
+  #    settings:
+  #      server: irc.libera.chat:6697
+  #      channels: "#ops"
 
 stream:
   # Child: send everything to a parent (metrics, ML anomaly bits, metadata).
@@ -212,12 +233,16 @@ stream:
 # Send metrics to time-series databases.
 exporting: []
 #  - name: graphite
-#    type: graphite               # graphite | opentsdb | opentsdb-http | influxdb | json | prometheus-remote-write
-#    destination: 10.0.0.10:2003
+#    type: graphite               # see the list below
+#    destination: 10.0.0.10:2003  # host:port, or http(s)://... to send the same lines over HTTP
 #    every: 10s
 #    prefix: vitals
 #    hosts: "*"
 #    charts: "system.* disk.*"
+#    data_source: average         # average | sum | as-collected
+#    send_labels: true            # chart labels as tags (graphite, opentsdb, influxdb, json, remote write, mongodb)
+#    buffer_on_failures: 10       # keep the samples of this many failed sends; -1 drops them
+#    timeout: 20s
 #  - name: influx
 #    type: influxdb
 #    destination: http://influx:8086
@@ -227,6 +252,24 @@ exporting: []
 #  - name: mimir
 #    type: prometheus-remote-write
 #    destination: http://mimir:9009/api/v1/push
+#  - name: kinesis
+#    type: kinesis                # JSON records; keys from here, AWS_* env, ~/.aws or the instance/task role
+#    stream: vitals-metrics
+#    region: eu-west-1
+#  - name: pubsub
+#    type: pubsub                 # JSON messages; service-account file, or the GCE/GKE metadata server
+#    project: my-project
+#    topic: vitals-metrics
+#    credentials_file: /etc/vitals/gcp.json
+#  - name: mongo
+#    type: mongodb                # one document per sample; SCRAM auth, TLS and mongodb+srv:// work
+#    destination: mongodb://vitals:secret@mongo:27017/?authSource=admin
+#    database: vitals
+#    collection: metrics
+#
+# Types: graphite, opentsdb (telnet), opentsdb-http, influxdb (v1 and v2 line
+# protocol), json (TCP lines or HTTP), prometheus-remote-write, kinesis,
+# pubsub, mongodb.
 
 # AI troubleshooting assistant, AI reports and the MCP server. Settings saved
 # in the dashboard (Settings -> AI) take precedence over these.

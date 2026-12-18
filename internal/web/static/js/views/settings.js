@@ -534,8 +534,9 @@ async function agent(el) {
       (info.plugins || []).length ? h('div', { class: 'mt muted' }, `External plugins: ${info.plugins.filter(p => p.state === 'running').length} running of ${info.plugins.length} found. `,
         can(MANAGER) ? h('a', { href: '#/settings/plugins' }, 'Manage plugins') : null) : null,
       (info.exporters || []).length ? h('div', { class: 'mt' }, h('h3', null, 'Exporters'),
-        table(['Name', 'Type', 'Destination', 'Samples sent', 'Last sent', 'Last error'], info.exporters.map(x => h('tr', null,
+        table(['Name', 'Type', 'Destination', 'Samples sent', 'Buffered', 'Dropped', 'Last sent', 'Last error'], info.exporters.map(x => h('tr', null,
           h('td', null, x.name), h('td', null, x.type), h('td', { class: 'mono' }, x.destination), h('td', { class: 'num' }, fmtNum(x.samples_sent)),
+          h('td', { class: 'num' }, fmtNum(x.samples_buffered || 0)), h('td', { class: 'num' }, fmtNum(x.samples_lost || 0)),
           h('td', null, x.last_sent ? fmtAgo(x.last_sent) : 'never'), h('td', { class: 'muted' }, x.last_error || ''))))) : null));
 }
 

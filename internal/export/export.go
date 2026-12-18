@@ -5,6 +5,7 @@ package export
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -20,14 +22,21 @@ import (
 	"sync"
 	"time"
 
+	"vitals/internal/cloud"
 	"vitals/internal/engine"
+	"vitals/internal/mongo"
 	"vitals/internal/storage"
 )
 
 // Config configures one exporting connector.
 type Config struct {
-	Name        string            `yaml:"name" json:"name"`
-	Type        string            `yaml:"type" json:"type"` // graphite | opentsdb | opentsdb-http | influxdb | json | prometheus-remote-write
+	Name string `yaml:"name" json:"name"`
+	// Type: graphite | opentsdb | opentsdb-http | influxdb | json |
+	// prometheus-remote-write | kinesis | pubsub | mongodb
+	Type string `yaml:"type" json:"type"`
+	// Destination: host:port for the TCP protocols (graphite, opentsdb, json),
+	// or an http(s):// URL to send the same lines over HTTP; the URL of the
+	// HTTP APIs; a mongodb:// URI.
 	Destination string            `yaml:"destination" json:"destination"`
 	Every       time.Duration     `yaml:"every" json:"every"`
 	Prefix      string            `yaml:"prefix" json:"prefix"`
@@ -36,10 +45,33 @@ type Config struct {
 	Headers     map[string]string `yaml:"headers" json:"headers,omitempty"`
 	Username    string            `yaml:"username" json:"username,omitempty"`
 	Password    string            `yaml:"password" json:"-"`
-	Database    string            `yaml:"database" json:"database,omitempty"` // influx v1
+	Database    string            `yaml:"database" json:"database,omitempty"` // influx v1, mongodb
 	Org         string            `yaml:"org" json:"org,omitempty"`           // influx v2
 	Bucket      string            `yaml:"bucket" json:"bucket,omitempty"`     // influx v2
 	Token       string            `yaml:"token" json:"-"`                     // influx v2
+
+	// DataSource is what each sample holds: average (default) or sum over
+	// the interval, or as-collected (the last value).
+	DataSource string `yaml:"data_source" json:"data_source,omitempty"`
+	// BufferOnFailures keeps the samples of this many failed cycles and
+	// sends them with the next one (default 10; -1 to drop them).
+	BufferOnFailures int `yaml:"buffer_on_failures" json:"buffer_on_failures,omitempty"`
+	// SendLabels adds chart labels as tags/labels where the format has them.
+	SendLabels bool `yaml:"send_labels" json:"send_labels,omitempty"`
+	// Timeout of one send (default 20s).
+	Timeout time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+
+	// AWS Kinesis
+	Stream    string `yaml:"stream" json:"stream,omitempty"`
+	Region    string `yaml:"region" json:"region,omitempty"`
+	AccessKey string `yaml:"access_key" json:"-"`
+	SecretKey string `yaml:"secret_key" json:"-"`
+	// Google Cloud Pub/Sub
+	Project         string `yaml:"project" json:"project,omitempty"`
+	Topic           string `yaml:"topic" json:"topic,omitempty"`
+	CredentialsFile string `yaml:"credentials_file" json:"credentials_file,omitempty"`
+	// MongoDB
+	Collection string `yaml:"collection" json:"collection,omitempty"`
 }
 
 // Sample is one exported value.
@@ -67,6 +99,15 @@ func match(pattern, s string) bool {
 
 // Collect gathers per-dimension averages over (now-every, now].
 func Collect(e *engine.Engine, hosts, charts string, every int64) []Sample {
+	return CollectAs(e, hosts, charts, every, "average")
+}
+
+// CollectAs gathers one sample per dimension: the average or sum over
+// (now-every, now], or the last value collected ("as-collected").
+func CollectAs(e *engine.Engine, hosts, charts string, every int64, source string) []Sample {
+	if source != "sum" && source != "as-collected" {
+		source = "average"
+	}
 	var out []Sample
 	now := time.Now().Unix()
 	for _, h := range e.Hosts() {
@@ -84,13 +125,22 @@ func Collect(e *engine.Engine, hosts, charts string, every int64) []Sample {
 				continue
 			}
 			g := storage.Grid{First: last, Step: every, N: 1}
+			var lastVals map[string]float64
+			if source == "as-collected" {
+				lastVals = c.LastValues()
+			}
 			for _, d := range c.Dims() {
-				r := e.Store.Query(d.Key, 0, g, "average")
-				if math.IsNaN(r.Values[0]) {
+				var v float64
+				if lastVals != nil {
+					v = lastVals[d.Def.ID]
+				} else {
+					v = e.Store.Query(d.Key, 0, g, source).Values[0]
+				}
+				if math.IsNaN(v) {
 					continue
 				}
 				out = append(out, Sample{Host: info.GUID, Hostname: info.Hostname, Chart: def.ID, Context: def.Context, Family: def.Family,
-					Dim: d.Def.Name, Units: def.Units, Labels: def.Labels, T: last, V: r.Values[0]})
+					Dim: d.Def.Name, Units: def.Units, Labels: def.Labels, T: last, V: v})
 			}
 		}
 	}
@@ -103,12 +153,18 @@ type Exporter struct {
 	e      *engine.Engine
 	client *http.Client
 
+	aws    *cloud.AWS
+	google *cloud.Google
+	mongo  *mongo.Client
+
 	mu       sync.Mutex
 	lastErr  string
 	lastSent int64
 	sent     int64
+	lost     int64
 	cycles   int64 // export cycles that had samples to send
 	last     CycleStats
+	pending  [][]Sample // samples of failed cycles, oldest first
 }
 
 // CycleStats describes the latest export cycle, in samples.
@@ -138,14 +194,46 @@ func New(e *engine.Engine, cfg Config) *Exporter {
 	if cfg.Name == "" {
 		cfg.Name = cfg.Type
 	}
-	return &Exporter{cfg: cfg, e: e, client: &http.Client{Timeout: 20 * time.Second}}
+	if cfg.BufferOnFailures == 0 {
+		cfg.BufferOnFailures = 10
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 20 * time.Second
+	}
+	x := &Exporter{cfg: cfg, e: e, client: &http.Client{Timeout: cfg.Timeout}}
+	switch cfg.Type {
+	case "kinesis":
+		x.aws = &cloud.AWS{AccessKey: cfg.AccessKey, SecretKey: cfg.SecretKey}
+	case "pubsub":
+		x.google = &cloud.Google{CredentialsFile: cfg.CredentialsFile, Scope: "https://www.googleapis.com/auth/pubsub"}
+	}
+	return x
 }
 
 // Status reports the exporter state.
 func (x *Exporter) Status() map[string]any {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return map[string]any{"name": x.cfg.Name, "type": x.cfg.Type, "destination": x.cfg.Destination, "last_error": x.lastErr, "last_sent": x.lastSent, "samples_sent": x.sent}
+	var pending int
+	for _, p := range x.pending {
+		pending += len(p)
+	}
+	return map[string]any{"name": x.cfg.Name, "type": x.cfg.Type, "destination": x.where(), "last_error": x.lastErr, "last_sent": x.lastSent,
+		"samples_sent": x.sent, "samples_buffered": pending, "samples_lost": x.lost}
+}
+
+// where describes the destination for the status page, without passwords.
+func (x *Exporter) where() string {
+	switch x.cfg.Type {
+	case "kinesis":
+		return x.cfg.Stream + " (" + x.cfg.Region + ")"
+	case "pubsub":
+		return "projects/" + x.cfg.Project + "/topics/" + x.cfg.Topic
+	}
+	if u, err := url.Parse(x.cfg.Destination); err == nil && u.User != nil {
+		return u.Redacted()
+	}
+	return x.cfg.Destination
 }
 
 // Run exports periodically until ctx ends.
@@ -159,27 +247,94 @@ func (x *Exporter) Run(ctx context.Context) {
 			return
 		case <-tk.C:
 		}
-		samples := Collect(x.e, x.cfg.Hosts, x.cfg.Charts, every)
-		err := x.send(samples)
-		x.mu.Lock()
-		if len(samples) > 0 {
-			x.cycles++
-			n := int64(len(samples))
-			x.last = CycleStats{Buffered: n, Sent: n}
-			if err != nil {
-				x.last.Sent, x.last.Lost = 0, n
-			}
-		}
-		if err != nil {
-			x.lastErr = err.Error()
-			log.Printf("export %s: %v", x.cfg.Name, err)
-		} else {
-			x.lastErr = ""
-			x.lastSent = time.Now().Unix()
-			x.sent += int64(len(samples))
-		}
-		x.mu.Unlock()
+		x.cycle(CollectAs(x.e, x.cfg.Hosts, x.cfg.Charts, every, x.cfg.DataSource))
 	}
+}
+
+// cycle sends this cycle's samples together with those kept from failed
+// cycles; on failure it keeps them, up to BufferOnFailures cycles.
+func (x *Exporter) cycle(samples []Sample) {
+	x.mu.Lock()
+	batch := samples
+	if len(x.pending) > 0 {
+		var all []Sample
+		for _, p := range x.pending {
+			all = append(all, p...)
+		}
+		batch = append(all, samples...)
+	}
+	x.mu.Unlock()
+	err := x.send(batch)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	x.cycles++
+	n := int64(len(batch))
+	x.last = CycleStats{Buffered: n, Sent: n}
+	if err != nil {
+		x.lastErr = err.Error()
+		log.Printf("export %s: %v", x.cfg.Name, err)
+		x.last.Sent = 0
+		if x.cfg.BufferOnFailures > 0 && len(samples) > 0 {
+			x.pending = append(x.pending, samples)
+		}
+		var lost int64
+		for x.cfg.BufferOnFailures >= 0 && len(x.pending) > x.cfg.BufferOnFailures {
+			lost += int64(len(x.pending[0]))
+			x.pending = x.pending[1:]
+		}
+		if x.cfg.BufferOnFailures < 0 {
+			lost = int64(len(samples))
+		}
+		x.last.Lost = lost
+		x.lost += lost
+		return
+	}
+	x.pending = nil
+	x.lastErr = ""
+	x.lastSent = time.Now().Unix()
+	x.sent += n
+}
+
+func isURL(s string) bool { return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") }
+
+// labelPairs returns a chart's labels, without Vitals' internal ones, sorted.
+func labelPairs(l map[string]string) [][2]string {
+	var out [][2]string
+	for k, v := range l {
+		if !strings.HasPrefix(k, "_") {
+			out = append(out, [2]string{k, v})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
+	return out
+}
+
+// jsonRecord is one sample in the JSON formats (json, kinesis, pubsub).
+func (x *Exporter) jsonRecord(s Sample) map[string]any {
+	return map[string]any{"prefix": x.cfg.Prefix, "host": s.Hostname, "host_id": s.Host, "chart": s.Chart, "context": s.Context, "family": s.Family,
+		"dimension": s.Dim, "units": s.Units, "timestamp": s.T, "value": s.V, "labels": s.Labels}
+}
+
+// jsonChunks renders samples as JSON lines, cut into chunks of at most max bytes.
+func (x *Exporter) jsonChunks(samples []Sample, max int) [][]byte {
+	var out [][]byte
+	var cur bytes.Buffer
+	for _, s := range samples {
+		js, _ := json.Marshal(x.jsonRecord(s))
+		if cur.Len() > 0 && cur.Len()+len(js)+1 > max {
+			out = append(out, append([]byte(nil), cur.Bytes()...))
+			cur.Reset()
+		}
+		cur.Write(js)
+		cur.WriteByte('\n')
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.Bytes())
+	}
+	return out
 }
 
 func clean(s string) string {
@@ -243,26 +398,45 @@ func (x *Exporter) send(samples []Sample) error {
 	switch x.cfg.Type {
 	case "graphite":
 		for _, s := range samples {
-			fmt.Fprintf(&b, "%s.%s.%s.%s %s %d\n", p, clean(s.Hostname), clean(s.Chart), clean(s.Dim), ff(s.V), s.T)
+			fmt.Fprintf(&b, "%s.%s.%s.%s", p, clean(s.Hostname), clean(s.Chart), clean(s.Dim))
+			if x.cfg.SendLabels { // Graphite 1.1 tags
+				for _, l := range labelPairs(s.Labels) {
+					fmt.Fprintf(&b, ";%s=%s", clean(l[0]), strings.NewReplacer(";", "_", " ", "_", "~", "_").Replace(l[1]))
+				}
+			}
+			fmt.Fprintf(&b, " %s %d\n", ff(s.V), s.T)
+		}
+		if isURL(x.cfg.Destination) {
+			return x.httpPost(x.cfg.Destination, "text/plain; charset=utf-8", b.Bytes(), nil)
 		}
 		return x.tcp(b.Bytes())
 	case "opentsdb":
 		for _, s := range samples {
-			fmt.Fprintf(&b, "put %s.%s.%s %d %s host=%s\n", p, clean(s.Context), clean(s.Dim), s.T, ff(s.V), clean(s.Hostname))
+			fmt.Fprintf(&b, "put %s.%s.%s %d %s host=%s", p, clean(s.Context), clean(s.Dim), s.T, ff(s.V), clean(s.Hostname))
+			if x.cfg.SendLabels {
+				for _, l := range labelPairs(s.Labels) {
+					fmt.Fprintf(&b, " %s=%s", clean(l[0]), clean(l[1]))
+				}
+			}
+			b.WriteByte('\n')
+		}
+		if isURL(x.cfg.Destination) { // the same samples through the HTTP API
+			return x.openTSDBHTTP(samples)
 		}
 		return x.tcp(b.Bytes())
 	case "opentsdb-http":
-		var arr []map[string]any
-		for _, s := range samples {
-			arr = append(arr, map[string]any{"metric": p + "." + clean(s.Context) + "." + clean(s.Dim), "timestamp": s.T, "value": s.V,
-				"tags": map[string]string{"host": clean(s.Hostname), "chart": clean(s.Chart)}})
-		}
-		js, _ := json.Marshal(arr)
-		return x.httpPost(strings.TrimRight(x.cfg.Destination, "/")+"/api/put", "application/json", js, nil)
+		return x.openTSDBHTTP(samples)
 	case "influxdb":
 		for _, s := range samples {
-			fmt.Fprintf(&b, "%s_%s,host=%s,chart=%s,dimension=%s value=%s %d\n", p, strings.ReplaceAll(clean(s.Context), ".", "_"),
-				esc(s.Hostname), esc(s.Chart), esc(s.Dim), ff(s.V), s.T)
+			fmt.Fprintf(&b, "%s_%s,host=%s,chart=%s,dimension=%s", p, strings.ReplaceAll(clean(s.Context), ".", "_"), esc(s.Hostname), esc(s.Chart), esc(s.Dim))
+			if x.cfg.SendLabels {
+				for _, l := range labelPairs(s.Labels) {
+					if v := esc(l[1]); v != "" {
+						fmt.Fprintf(&b, ",%s=%s", esc(l[0]), v)
+					}
+				}
+			}
+			fmt.Fprintf(&b, " value=%s %d\n", ff(s.V), s.T)
 		}
 		u := strings.TrimRight(x.cfg.Destination, "/")
 		var hdr map[string]string
@@ -278,18 +452,161 @@ func (x *Exporter) send(samples []Sample) error {
 		}
 		return x.httpPost(u, "text/plain; charset=utf-8", b.Bytes(), hdr)
 	case "json":
+		if !isURL(x.cfg.Destination) { // Netdata's json connector: one object per line over TCP
+			for _, c := range x.jsonChunks(samples, 1<<30) {
+				b.Write(c)
+			}
+			return x.tcp(b.Bytes())
+		}
 		var arr []map[string]any
 		for _, s := range samples {
-			arr = append(arr, map[string]any{"prefix": p, "host": s.Hostname, "host_id": s.Host, "chart": s.Chart, "context": s.Context, "family": s.Family,
-				"dimension": s.Dim, "units": s.Units, "timestamp": s.T, "value": s.V, "labels": s.Labels})
+			arr = append(arr, x.jsonRecord(s))
 		}
 		js, _ := json.Marshal(arr)
 		return x.httpPost(x.cfg.Destination, "application/json", js, nil)
 	case "prometheus-remote-write":
-		body := snappyLiteral(remoteWrite(p, samples))
+		body := snappyLiteral(remoteWrite(p, samples, x.cfg.SendLabels))
 		return x.httpPost(x.cfg.Destination, "application/x-protobuf", body, map[string]string{"Content-Encoding": "snappy", "X-Prometheus-Remote-Write-Version": "0.1.0"})
+	case "kinesis":
+		return x.kinesis(samples)
+	case "pubsub":
+		return x.pubsub(samples)
+	case "mongodb":
+		return x.mongodb(samples)
 	}
 	return fmt.Errorf("unknown exporter type %q", x.cfg.Type)
+}
+
+func (x *Exporter) openTSDBHTTP(samples []Sample) error {
+	var arr []map[string]any
+	for _, s := range samples {
+		tags := map[string]string{"host": clean(s.Hostname), "chart": clean(s.Chart)}
+		if x.cfg.SendLabels {
+			for _, l := range labelPairs(s.Labels) {
+				tags[clean(l[0])] = clean(l[1])
+			}
+		}
+		arr = append(arr, map[string]any{"metric": x.cfg.Prefix + "." + clean(s.Context) + "." + clean(s.Dim), "timestamp": s.T, "value": s.V, "tags": tags})
+	}
+	js, _ := json.Marshal(arr)
+	return x.httpPost(strings.TrimRight(x.cfg.Destination, "/")+"/api/put", "application/json", js, nil)
+}
+
+// kinesis puts the samples, as JSON lines, into a Kinesis data stream
+// (PutRecords: at most 500 records and 5 MiB per call, 1 MiB per record).
+func (x *Exporter) kinesis(samples []Sample) error {
+	if x.cfg.Stream == "" || x.cfg.Region == "" {
+		return fmt.Errorf("kinesis needs stream and region")
+	}
+	u := x.cfg.Destination
+	if u == "" {
+		u = "https://kinesis." + x.cfg.Region + ".amazonaws.com/"
+	}
+	chunks := x.jsonChunks(samples, 512<<10)
+	ctx, cancel := context.WithTimeout(context.Background(), x.cfg.Timeout)
+	defer cancel()
+	for len(chunks) > 0 {
+		n := min(len(chunks), 8) // 8 x 512 KiB stays under the 5 MiB call limit
+		var recs []map[string]string
+		for i, c := range chunks[:n] {
+			recs = append(recs, map[string]string{"Data": base64.StdEncoding.EncodeToString(c), "PartitionKey": fmt.Sprintf("%s-%d", samples[0].Hostname, i)})
+		}
+		chunks = chunks[n:]
+		body, _ := json.Marshal(map[string]any{"StreamName": x.cfg.Stream, "Records": recs})
+		resp, err := x.aws.Do(ctx, x.client, "POST", u, x.cfg.Region, "kinesis", body,
+			map[string]string{"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "Kinesis_20131202.PutRecords"})
+		if err != nil {
+			return err
+		}
+		var r struct {
+			FailedRecordCount int
+			Records           []struct{ ErrorCode, ErrorMessage string }
+		}
+		json.Unmarshal(resp, &r)
+		if r.FailedRecordCount > 0 {
+			for _, rec := range r.Records {
+				if rec.ErrorCode != "" {
+					return fmt.Errorf("kinesis: %d of %d records failed: %s %s", r.FailedRecordCount, len(recs), rec.ErrorCode, rec.ErrorMessage)
+				}
+			}
+			return fmt.Errorf("kinesis: %d of %d records failed", r.FailedRecordCount, len(recs))
+		}
+	}
+	return nil
+}
+
+// pubsub publishes the samples, as JSON lines, to a Pub/Sub topic.
+func (x *Exporter) pubsub(samples []Sample) error {
+	project := x.cfg.Project
+	if project == "" {
+		project = x.google.ProjectID()
+	}
+	if project == "" || x.cfg.Topic == "" {
+		return fmt.Errorf("pubsub needs project and topic")
+	}
+	base := strings.TrimRight(x.cfg.Destination, "/")
+	if base == "" || base == "pubsub.googleapis.com" {
+		base = "https://pubsub.googleapis.com"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), x.cfg.Timeout)
+	defer cancel()
+	tok, err := x.google.Token(ctx)
+	if err != nil {
+		return err
+	}
+	u := base + "/v1/projects/" + url.PathEscape(project) + "/topics/" + url.PathEscape(x.cfg.Topic) + ":publish"
+	chunks := x.jsonChunks(samples, 1<<20)
+	for len(chunks) > 0 {
+		n := min(len(chunks), 6) // a publish call takes up to 10 MB
+		var msgs []map[string]any
+		for _, c := range chunks[:n] {
+			msgs = append(msgs, map[string]any{"data": base64.StdEncoding.EncodeToString(c), "attributes": map[string]string{"source": "vitals", "host": samples[0].Hostname}})
+		}
+		chunks = chunks[n:]
+		body, _ := json.Marshal(map[string]any{"messages": msgs})
+		if err := x.httpPost(u, "application/json", body, map[string]string{"Authorization": "Bearer " + tok}); err != nil {
+			return fmt.Errorf("pubsub: %v", err)
+		}
+	}
+	return nil
+}
+
+// mongodb inserts one document per sample.
+func (x *Exporter) mongodb(samples []Sample) error {
+	if x.mongo == nil {
+		o, err := mongo.ParseURI(x.cfg.Destination)
+		if err != nil {
+			return err
+		}
+		x.mongo = mongo.New(o)
+		if x.cfg.Database == "" {
+			x.cfg.Database = o.Database
+		}
+	}
+	db, coll := x.cfg.Database, x.cfg.Collection
+	if db == "" {
+		db = "vitals"
+	}
+	if coll == "" {
+		coll = "metrics"
+	}
+	docs := make([]mongo.D, 0, len(samples))
+	for _, s := range samples {
+		d := mongo.Doc("prefix", x.cfg.Prefix, "host", s.Hostname, "host_id", s.Host, "chart", s.Chart, "context", s.Context, "family", s.Family,
+			"dimension", s.Dim, "units", s.Units, "timestamp", s.T, "time", time.Unix(s.T, 0), "value", s.V)
+		if x.cfg.SendLabels {
+			l := mongo.D{}
+			for _, kv := range labelPairs(s.Labels) {
+				l = append(l, mongo.E{Key: kv[0], Value: kv[1]})
+			}
+			d = append(d, mongo.E{Key: "labels", Value: l})
+		}
+		docs = append(docs, d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), x.cfg.Timeout)
+	defer cancel()
+	_, err := x.mongo.Insert(ctx, db, coll, docs)
+	return err
 }
 
 func esc(s string) string {
@@ -316,10 +633,19 @@ func pbBytes(b []byte, field int, data []byte) []byte {
 	return append(b, data...)
 }
 
-func remoteWrite(prefix string, samples []Sample) []byte {
+func remoteWrite(prefix string, samples []Sample, withLabels bool) []byte {
 	var out []byte
 	for _, s := range samples {
 		labels := [][2]string{{"__name__", PromName(prefix, s.Context, s.Units)}, {"chart", s.Chart}, {"dimension", s.Dim}, {"family", s.Family}, {"instance", s.Hostname}}
+		if withLabels {
+			for _, l := range labelPairs(s.Labels) {
+				switch k := clean(l[0]); k {
+				case "__name__", "chart", "dimension", "family", "instance":
+				default:
+					labels = append(labels, [2]string{k, l[1]})
+				}
+			}
+		}
 		sort.Slice(labels, func(i, j int) bool { return labels[i][0] < labels[j][0] })
 		var ts []byte
 		for _, l := range labels {

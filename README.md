@@ -17,13 +17,13 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | MCP server | Every node's data for Claude Code, Claude Desktop, IDEs and other AI clients, over the Model Context Protocol. |
 | Alerts | **Netdata's own health.d alerts** (all 1,180 of them, read from a Netdata install), 21 Vitals stock alerts, and your own, created and **tested from the UI**, or in YAML or Netdata's format. Netdata expressions, lookups, label filters, hysteresis, flap damping, repeats. |
 | Silencing | Silencing rules by alert, node, context and severity, with time windows. |
-| Notifications | Webhook, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie, Splunk On-Call, Alertmanager, ntfy, Gotify, Pushover, Mattermost, Rocket.Chat, Google Chat, Matrix, Twilio SMS, email (SMTP) and custom scripts. All of them, any number of channels, with routing filters. |
+| Notifications | Webhook, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie, Splunk On-Call, Splunk HEC, ServiceNow, Alertmanager, Alerta, Dynatrace, ilert, SIGNL4, Amazon SNS, Kafka, ntfy, Gotify, Pushover, Pushbullet, Prowl, Mattermost, Rocket.Chat, Google Chat, Flock, Matrix, IRC, syslog, SMS (Twilio, MessageBird, Kavenegar, SMSEagle, smstools3), email (SMTP) and custom scripts. All of them, any number of channels, with routing filters. |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
 | Multi-node views | Every chart can aggregate any set of nodes, grouped by dimension, node or instance. |
 | Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
 | Access control | Users with roles (viewer, manager, admin), API tokens, anonymous read-only mode, audit log of every change. |
 | Netdata collectors | Netdata's own plugins (go.d with its 100+ modules, python.d, charts.d, ebpf, systemd-journal, network-viewer, custom `*.plugin`) run unmodified, with their functions, virtual nodes and collector jobs. See [Netdata collectors](#netdata-collectors). |
-| Integrations | Prometheus scraping and `/allmetrics` endpoint, exporting to Graphite, OpenTSDB, InfluxDB, JSON and Prometheus remote write. |
+| Integrations | Prometheus scraping and `/allmetrics` endpoint, exporting to Graphite, OpenTSDB, InfluxDB, JSON, Prometheus remote write, AWS Kinesis, Google Cloud Pub/Sub and MongoDB. |
 
 <p>
   <img src="docs/screenshots/anomalies.png" width="32%" alt="Anomaly advisor">
@@ -155,6 +155,41 @@ Every status change is kept in the alert log. Silencing rules mute notifications
 
 Add channels in *Settings → Notifications* or in `vitals.yaml`. Each channel can filter by severity, alert name pattern, hostname pattern, alert class and recipient tag (`to:`). Deliveries are retried and listed in a history table; *Send test* checks a channel end to end. Secrets are never sent back to the browser.
 
+| Type | Settings |
+|---|---|
+| `webhook` | `url`, `method`, `headers` (`K: V; K2: V2`), `secret` (bearer token). Body: the event, title, message, severity and link as JSON. |
+| `slack`, `mattermost`, `rocketchat` | `url` (incoming webhook), `channel` |
+| `discord`, `teams`, `googlechat`, `flock`, `signl4` | `url` (webhook) |
+| `telegram` | `bot_token`, `chat_id` |
+| `matrix` | `homeserver`, `room_id`, `access_token` |
+| `irc` | `server` (`host:port`; TLS by default on 6697, or `tls: true`), `channels` (channels are joined; nicks get a private message), `nick`, `realname`, `password` |
+| `pagerduty` | `routing_key`. Recoveries resolve the incident. |
+| `opsgenie` | `api_key`, `api_url` (EU: `https://api.eu.opsgenie.com`). Recoveries close the alert. |
+| `splunk-oncall` | `url` (REST endpoint with routing key) |
+| `splunk` | `url` (HTTP Event Collector), `token`, `index`, `sourcetype` |
+| `servicenow` | `url` (instance), `username`, `password`. Events go to Event Management, keyed per alert so recoveries clear them. |
+| `alertmanager` | `url` |
+| `alerta` | `url` (API), `api_key`, `environment` |
+| `dynatrace` | `url` (environment), `token` (scope `events.ingest`), `entity_selector`, `event_type` |
+| `ilert` | `integration_key`, `url`. Recoveries resolve the alert. |
+| `awssns` | `topic_arn`, `region` (default: from the ARN), `access_key`/`secret_key` or `profile`; without keys the AWS environment variables, `~/.aws/credentials` or the instance/task role are used |
+| `kafka` | `url` (REST proxy topic URL, v2 or v3), `username`, `password` |
+| `ntfy` | `server`, `topic`, `token` |
+| `gotify` | `server`, `token` |
+| `pushover` | `token`, `user` |
+| `pushbullet` | `access_token`, `recipients` (emails and `#channel` tags; empty: your own devices), `source_device` |
+| `prowl` | `api_key` (several, comma separated) |
+| `twilio` | `account_sid`, `auth_token`, `from`, `to` |
+| `messagebird` | `access_key`, `originator`, `recipients` |
+| `kavenegar` | `api_key`, `sender`, `receptors` |
+| `smseagle` | `url`, `access_token`, `recipients`, `message_type` (`sms`, `mms`, `ring`, `tts`, `tts_advanced`), `duration`, `voice_id` |
+| `smstools3` | `recipients`, `spool_dir` (default `/var/spool/sms/outgoing`). Config file only. |
+| `syslog` | `targets`: Netdata's `[[facility.level][@host[:port]]/]prefix`, space separated (empty: the local syslog); `facility` (default `local6`), `format` (`rfc3164`, `rfc5424`), `protocol` (`udp`, `tcp`). Levels follow the status: crit, warning, info. |
+| `email` | `host`, `port`, `username`, `password`, `from`, `to`, `tls` (`starttls`, `tls`, `none`) |
+| `exec` | `command`: runs with the event as JSON on stdin and `ALERT_*` variables. Config file only. |
+
+Netdata's HipChat and Fleep methods are not offered: both services have shut down.
+
 ## Machine learning
 
 For each dimension Vitals trains a small k-means model (k=2) on six features (the value's differences, smoothed, with lagged copies) over the last `train_window` (6h by default) and retrains hourly. A sample is flagged anomalous when its distance to the nearest cluster centre reaches `threshold` (0.99) of the range of distances seen in training, i.e. it looks unlike almost anything in the recent history. Anomaly bits are stored with the samples, so anomaly rates are available at every tier and for every past window. Isolated flags are normal; real incidents show up as many metrics turning anomalous together, which the node anomaly rate and the advisor surface. Models train from the stored history, so they resume right after a restart. Set `ml.enabled: false` to turn it off.
@@ -175,7 +210,7 @@ Start a conversation from the page, or with **Ask AI** on an alert, on any chart
 | Anomaly analysis | what the ML models flagged, grouped into incidents, with likely causes |
 | Alert review | noisy, flapping and stuck alerts with tuning suggestions (config lines), and missing alerts |
 
-Generate one for any period and set of nodes, or **schedule** it daily, weekly or monthly (managers, in the UI or in `vitals.yaml`). Scheduled reports are shared with everyone who may use the assistant, and can be sent to notification channels: email, Slack, Mattermost, Rocket.Chat, Discord, Teams, Google Chat, Telegram, Matrix, ntfy, Gotify, Pushover, webhooks and scripts. A follow-up question on a report continues in your own copy.
+Generate one for any period and set of nodes, or **schedule** it daily, weekly or monthly (managers, in the UI or in `vitals.yaml`). Scheduled reports are shared with everyone who may use the assistant, and can be sent to notification channels: email, Slack, Mattermost, Rocket.Chat, Discord, Teams, Google Chat, Flock, Telegram, Matrix, ntfy, Gotify, Pushover, Pushbullet, webhooks and scripts. A follow-up question on a report continues in your own copy.
 
 ### Setting it up
 
@@ -282,11 +317,24 @@ Every install also keeps Netdata's stock alerts and shared configuration (about 
 ```yaml
 exporting:
   - name: graphite
-    type: graphite              # graphite | opentsdb | opentsdb-http | influxdb | json | prometheus-remote-write
+    type: graphite              # graphite | opentsdb | opentsdb-http | influxdb | json | prometheus-remote-write | kinesis | pubsub | mongodb
     destination: 10.0.0.10:2003
     every: 10s
     charts: 'system.* disk.*'
 ```
+
+| Type | Destination and settings |
+|---|---|
+| `graphite` | `host:port` (plaintext over TCP), or an `http(s)://` URL to POST the same lines. With `send_labels`, labels become Graphite tags (`;key=value`). |
+| `opentsdb`, `opentsdb-http` | `host:port` for the telnet protocol; a URL (or the `-http` type) for `/api/put`. Labels become tags. |
+| `influxdb` | URL; v1 with `database`, `username`, `password`, or v2 with `org`, `bucket`, `token`. |
+| `json` | `host:port` for one JSON object per line over TCP, or a URL to POST a JSON array. |
+| `prometheus-remote-write` | URL; `headers`, `username`/`password` or `token`. |
+| `kinesis` | `stream`, `region`, `access_key`/`secret_key` (or the AWS environment, `~/.aws/credentials`, the ECS task role or the EC2 instance role). Records are JSON, batched by PutRecords. |
+| `pubsub` | `project`, `topic`, `credentials_file` (a service-account key; without one, the GCE/GKE metadata server). Messages hold JSON arrays. |
+| `mongodb` | a `mongodb://` or `mongodb+srv://` URI (SCRAM-SHA-256/SHA-1, `tls=true`, `authSource`), `database` (default `vitals`), `collection` (default `metrics`). One document per sample. |
+
+Every exporter also takes `prefix`, `hosts` and `charts` (patterns), `data_source` (`average`, `sum` or `as-collected`), `send_labels`, `buffer_on_failures` (samples of this many failed cycles are kept and sent with the next; default 10) and `timeout`. The *Agent* settings page shows each exporter's samples sent, buffered and dropped, and its last error.
 
 `GET /api/v1/allmetrics?format=prometheus` exposes the latest values of every node in Prometheus format (`format=json` and `format=shell` also work).
 

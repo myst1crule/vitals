@@ -24,7 +24,7 @@ type Message struct {
 var MessageTypes = map[string]bool{
 	"webhook": true, "slack": true, "mattermost": true, "rocketchat": true, "discord": true, "teams": true,
 	"googlechat": true, "telegram": true, "ntfy": true, "gotify": true, "pushover": true, "matrix": true,
-	"email": true, "exec": true,
+	"email": true, "exec": true, "flock": true, "pushbullet": true,
 }
 
 // clip shortens text to n bytes on a line or rune boundary and points to the
@@ -168,6 +168,16 @@ func (d *Dispatcher) sendMessage(c Channel, m Message) error {
 		txn := strconv.FormatInt(time.Now().UnixNano(), 10)
 		u := strings.TrimRight(s["homeserver"], "/") + "/_matrix/client/v3/rooms/" + url.PathEscape(s["room_id"]) + "/send/m.room.message/" + txn
 		return d.post(u, map[string]any{"msgtype": "m.text", "body": m.Title + "\n\n" + full}, map[string]string{"Authorization": "Bearer " + s["access_token"], "__method": "PUT"})
+	case "flock":
+		if err := req(c, "url"); err != nil {
+			return err
+		}
+		return d.post(s["url"], map[string]any{"sendAs": map[string]string{"name": "Vitals"}, "text": m.Title + "\n\n" + clip(m, 3800)}, nil)
+	case "pushbullet":
+		if err := req(c, "access_token"); err != nil {
+			return err
+		}
+		return d.pushbullet(s, m.Title, clip(m, 8000), m.Link)
 	case "email":
 		return d.email(c, m.Title, time.Now(), full)
 	case "exec":
