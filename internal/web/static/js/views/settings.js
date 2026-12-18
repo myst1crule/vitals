@@ -437,7 +437,9 @@ async function plugins(el) {
     if (!data.enabled) { top.replaceChildren(head, h('div', { class: 'empty' }, 'External plugins are turned off in the configuration (plugins.enabled: false).')); return; }
     if (!list.length) {
       top.replaceChildren(head, intro, h('div', { class: 'empty' }, h('b', null, 'No plugins found'),
-        'Install Netdata’s plugins with packaging/netdata-plugins.sh, or put an executable *.plugin program into /etc/vitals/plugins.d.'));
+        h('span', null, 'Install Netdata’s plugins with ', h('code', null, 'sudo packaging/netdata-plugins.sh'),
+          ' (all of them), or pick some, e.g. ', h('code', null, '--only go.d,python.d'), '; ', h('code', null, '--list'),
+          ' shows what each collects. Or put an executable *.plugin program into /etc/vitals/plugins.d.')));
       return;
     }
     top.replaceChildren(head, intro, table(['Plugin', 'State', 'Charts', 'Jobs', 'Functions', 'Up', 'Every', ''], list.map(p => h('tr', null,

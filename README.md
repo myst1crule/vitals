@@ -230,13 +230,38 @@ Set `ai.mcp.enabled: false` to turn the endpoint off.
 
 Vitals runs Netdata's external plugins as Netdata does, so the collectors you already use keep working: go.d.plugin (MySQL, PostgreSQL, Redis, nginx, SNMP, Kubernetes, ...), python.d.plugin, charts.d.plugin, ebpf.plugin, systemd-journal.plugin, network-viewer.plugin, ipmi.plugin and your own `*.plugin` programs.
 
-**Getting the plugins.** Vitals looks for them where Netdata installs them (distribution packages, `/opt/netdata`, `/usr/local`). If Netdata is already installed, stop the agent so the collectors do not run twice (`systemctl disable --now netdata`) and Vitals takes over its plugins and configuration. Without Netdata, install only its plugins:
+**Getting the plugins.** Vitals looks for them where Netdata installs them (distribution packages, `/opt/netdata`, `/usr/local`). If Netdata is already installed, stop the agent so the collectors do not run twice (`systemctl disable --now netdata`) and Vitals takes over its plugins and configuration. Without Netdata, install the **plugin pack**: just Netdata's plugins, all of them or the ones you pick.
 
 ```sh
-sudo ./packaging/netdata-plugins.sh          # latest release; or give a version, e.g. v2.13.0
+./packaging/netdata-plugins.sh --list                    # what each plugin collects, and its size
+sudo ./packaging/netdata-plugins.sh --only go.d,python.d # just these (or: sudo ./packaging/install.sh --with-plugins=go.d,python.d)
+sudo ./packaging/netdata-plugins.sh                      # all of them; add a version to pin one, e.g. v2.13.0
 ```
 
-This downloads Netdata's official static build, checks its SHA-256, and unpacks just the plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute.
+This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, `docker build --build-arg NETDATA_PLUGINS=go.d .` (or `=all`) builds an image with the plugins inside. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
+
+| Plugin | What it collects | Size |
+|---|---|---|
+| `go.d` | 100+ collectors: MySQL, PostgreSQL, MongoDB, Redis, nginx, Apache, HAProxy, RabbitMQ, Kafka, Elasticsearch, SNMP devices, Kubernetes, Docker, DNS, TLS certificates, SMART, NVMe... | 210 MB |
+| `python.d` | The Python collectors not yet in go.d (needs `python3`) | 1 MB |
+| `charts.d` | Shell collectors, including your own (needs `bash`) | 1 MB |
+| `apps` | Processes by application, user and group (runs only with Vitals' own `collectors.apps` off) | 8 MB |
+| `ebpf` | eBPF kernel monitoring: syscalls, file, socket, cache and process activity | 87 MB |
+| `ebpf-go` | The newer Go eBPF collector, with DNS flow records | 7 MB |
+| `systemd-journal` | Netdata's journal explorer function, including remote journals (Vitals has its own Logs page) | 10 MB |
+| `network-viewer` | The network-connections function: every socket with its process | 17 MB |
+| `debugfs` | Memory fragmentation, zswap, power supplies | 5 MB |
+| `nfacct` | Netfilter accounting and connection tracking | 3 MB |
+| `perf` | CPU hardware and software performance counters | 3 MB |
+| `slabinfo` | Kernel slab allocator (off unless enabled) | 3 MB |
+| `ipmi` | IPMI hardware sensors and the system event log | 17 MB |
+| `ioping` | Disk latency probes (needs `bash`) | 1 MB |
+| `scripts.d` | Nagios-style check scripts as charts and alerts | 16 MB |
+| `otel` | OpenTelemetry metrics and logs receiver | 124 MB |
+| `netflow` | NetFlow, IPFIX and sFlow, with IP country and ASN databases | 215 MB |
+| `dem` | Digital experience monitoring: real-user metrics, browser journeys, Lighthouse | 160 MB |
+
+Every install also keeps Netdata's stock alerts and shared configuration (about 2 MB). All of them together come to about 770 MB; `go.d` alone, the one most people want, is about 225 MB.
 
 **Configuring collectors.** Exactly as for Netdata: `go.d/*.conf`, `python.d/*.conf`, `charts.d/*.conf` in the Netdata configuration directory (`/etc/netdata`, `/opt/netdata/etc/netdata`, or `/opt/vitals/netdata/etc/netdata`). `[plugins]` and `[plugin:NAME]` in `netdata.conf` are honoured; the `plugins:` section of `vitals.yaml` overrides them (enable or disable a plugin, its frequency, extra arguments).
 
@@ -246,11 +271,11 @@ This downloads Netdata's official static build, checks its SHA-256, and unpacks 
 - Variables (`VARIABLE`) are usable in Vitals alerts, e.g. `warn: $this > $max_connections * 0.8`.
 - Virtual nodes (`HOST_DEFINE`): SNMP devices and other remote systems a plugin monitors appear as nodes of their own, stream to parents, and go stale when the plugin stops reporting them.
 - Functions: whatever a plugin registers (database top queries, running queries, deadlock and error details, `systemd-journal`, `network-connections`, ...) appears on the Functions page with its tables, filters and selectors, on the local node and through parents.
-- Collector jobs (dynamic configuration): go.d waits for the agent to confirm each job before collecting; Vitals confirms them, remembers the jobs you disable, and lists every job in *Settings → Plugins* with its status, configuration, and Enable / Disable / Restart buttons.
+- Collector jobs (dynamic configuration): go.d waits for the agent to confirm each job before collecting; Vitals confirms them and lists every job in *Settings → Plugins* with its status. Add a job (pick the module, fill in a form built from the plugin's own schema, *Test* it against the service first), edit one, see it as YAML, enable, disable, restart or remove it. Jobs you add or change there are kept in `<data_dir>/netdata/dyncfg` and given back to the plugin when it restarts, as Netdata does.
 - Netdata's restart rules: a plugin that exits after collecting is restarted, one that fails before producing anything, or keeps failing, is disabled with its last log lines shown.
 - The environment Netdata gives plugins (`NETDATA_USER_CONFIG_DIR`, `NETDATA_STOCK_CONFIG_DIR`, `NETDATA_LIB_DIR`, `NETDATA_HOST_PREFIX`...). Their state lives in `<data_dir>/netdata`.
 
-**Differences.** Collector jobs cannot be added or edited from the dashboard: edit the `.conf` files and restart the plugin. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d` alerts for the plugins' charts are loaded too (see [Alerts](#alerts)).
+**Differences.** Jobs in `.conf` files can be edited from the dashboard, but the change is kept by Vitals, not written back to the file. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d` alerts for the plugins' charts are loaded too (see [Alerts](#alerts)).
 
 ## Exporting
 
