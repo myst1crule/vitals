@@ -374,6 +374,9 @@ func (e *Engine) Composite(req CompositeRequest) *DataResponse {
 	if req.GroupBy != "" && req.GroupBy != "dimension" && resp.ChartType == "stacked" && (resp.Units == "%" || strings.Contains(resp.Units, "percent")) {
 		resp.ChartType = "line" // stacking per-node percentages would add up to nonsense
 	}
+	if req.GroupBy != "" && req.GroupBy != "dimension" && resp.ChartType == "heatmap" {
+		resp.ChartType = "line" // rows of a heatmap are buckets, not nodes or instances
+	}
 	if req.GroupBy == "node" || req.GroupBy == "instance" {
 		sort.SliceStable(resp.Series, func(i, j int) bool { return resp.Series[i].Name < resp.Series[j].Name })
 	}

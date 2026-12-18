@@ -204,6 +204,8 @@ pre.snippet { background: var(--surface-3); border: 1px solid var(--border); bor
 .vchart .legend .li .v { color: var(--text-primary); font-variant-numeric: tabular-nums; font-weight: 550; min-width: 34px; display: inline-block; }
 .vchart .legend .li.off { opacity: 0.38; }
 .vchart .legend .li.off .v { text-decoration: line-through; }
+.vchart .legend .heatkey { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.vchart .legend .heatkey .ramp { width: 120px; height: 8px; border-radius: 2px; }
 .vchart .hovertime { position: absolute; right: 12px; top: 30px; font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .vchart.tall .plot { min-height: 300px; }
 .vchart .score { font-size: 11px; color: var(--accent-text); font-weight: 600; }

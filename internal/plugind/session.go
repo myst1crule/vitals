@@ -412,10 +412,8 @@ func (s *session) defineChart(w []string) {
 		d.Context = full
 	}
 	switch t := param(w, 7); t {
-	case "line", "area", "stacked":
+	case "line", "area", "stacked", "heatmap":
 		d.Type = t
-	case "heatmap":
-		d.Type = "stacked"
 	default:
 		d.Type = "line"
 	}

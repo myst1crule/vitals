@@ -82,7 +82,7 @@ Without `-config`, `/etc/vitals/vitals.yaml` is used if it exists.
 ## Using the dashboard
 
 - **Scope and time.** The node picker at the top switches between one node and all nodes; the time picker offers relative windows (5 minutes to a year) or a custom range. Space pauses and resumes.
-- **Charts.** Hover to read values (all charts share the cursor), drag to zoom into a range, double-click to go back to live. Click a legend entry to toggle a dimension; Alt/Cmd-click to show only that one. Each chart's menu exports CSV, shows the data as a table, changes the time aggregation, or pins it to a dashboard.
+- **Charts.** Hover to read values (all charts share the cursor), drag to zoom into a range, double-click to go back to live. Click a legend entry to toggle a dimension; Alt/Cmd-click to show only that one. Each chart's menu exports CSV, shows the data as a table, changes the time aggregation, switches between line, area, stacked and heatmap, or pins it to a dashboard. Heatmaps (histograms from Prometheus and Netdata's plugins) put one bucket per row and color each cell by its value; hover a cell for its bucket, value and share of that interval.
 - **Anomaly ribbon.** The thin purple lane above every plot shows how much of that chart was flagged anomalous at each moment.
 - **Shift+drag** highlights an interval on every chart. The Anomalies page ranks metrics by anomaly rate inside it; Correlations ranks the metrics that changed most compared to the period before it.
 - **Metrics** groups every chart by section and family with a filterable table of contents. With "All nodes" selected, each chart aggregates the same metric across nodes; switch its grouping to *by node* or *by instance* to compare them.
@@ -223,7 +223,7 @@ Set `ai.mcp.enabled: false` to turn the endpoint off.
 
 - **Built in**: `/proc` and `/sys` (CPU, interrupts, memory, PSI, disks, filesystems, network, TCP/UDP, sockets, softnet, conntrack, entropy, ZFS ARC), applications and users, cgroups (Docker, Podman, Kubernetes/CRI, LXC, systemd services), hardware sensors and batteries.
 - **Service collectors** (auto-detected on localhost, or configured): nginx, Apache, Redis, Memcached, HTTP checks, TCP port checks, TLS certificate expiry, DNS queries.
-- **Prometheus**: scrape any `/metrics` endpoint; counters become rates, each metric family becomes a chart.
+- **Prometheus**: scrape any `/metrics` endpoint; counters become rates, each metric family becomes a chart, and each histogram a heatmap of its buckets.
 - **External plugins**: Netdata's collectors, and any executable named `*.plugin` that speaks Netdata's plugins.d text protocol on stdout. See [`examples/plugins/example.plugin`](examples/plugins/example.plugin) and the next section.
 
 ## Netdata collectors
@@ -275,7 +275,7 @@ Every install also keeps Netdata's stock alerts and shared configuration (about 
 - Netdata's restart rules: a plugin that exits after collecting is restarted, one that fails before producing anything, or keeps failing, is disabled with its last log lines shown.
 - The environment Netdata gives plugins (`NETDATA_USER_CONFIG_DIR`, `NETDATA_STOCK_CONFIG_DIR`, `NETDATA_LIB_DIR`, `NETDATA_HOST_PREFIX`...). Their state lives in `<data_dir>/netdata`.
 
-**Differences.** Jobs in `.conf` files can be edited from the dashboard, but the change is kept by Vitals, not written back to the file. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Heatmap charts are drawn as stacked areas. Netdata's `health.d` alerts for the plugins' charts are loaded too (see [Alerts](#alerts)).
+**Differences.** Jobs in `.conf` files can be edited from the dashboard, but the change is kept by Vitals, not written back to the file. apps.plugin is off while Vitals' own applications collector (`collectors.apps`) is on, since both draw the same charts. Netdata's `health.d` alerts for the plugins' charts are loaded too (see [Alerts](#alerts)).
 
 ## Exporting
 

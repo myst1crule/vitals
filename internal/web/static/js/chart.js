@@ -1,10 +1,12 @@
 // VChart: a chart card backed by uPlot, fed from /api/v1/data or /api/v1/composite.
 
-import { h, icon, api, qs, unitScale, fmtNum, fmtTime, seriesStyle, cssVar, popupMenu, downloadText, modal } from './util.js';
+import { h, icon, api, qs, unitScale, fmtNum, fmtTime, seriesStyle, cssVar, popupMenu, downloadText, modal, floatTip } from './util.js';
+import { heatColors, heatMax, heatLevel, drawHeat, rowLabels } from './heatmap.js';
 import { S, on, emit, setTime, setHighlight, isLive, resetLive, nodeName, absTime } from './state.js';
 
 const all = new Set();
 const visible = new Set();
+const tip = floatTip();
 
 const io = new IntersectionObserver(entries => {
   for (const e of entries) {
@@ -112,6 +114,18 @@ export class VChart {
       }
       items.push('-');
     }
+    if (this.resp && this.resp.series && this.resp.series.length) {
+      const own = this.resp.chart_type, cur = this.type(this.resp);
+      items.push({ header: 'Chart type' });
+      for (const t of ['line', 'area', 'stacked', 'heatmap']) {
+        if (t === 'heatmap' && this.resp.series.length < 2) continue;
+        items.push({ label: t + (t === own ? ' (default)' : ''), on: cur === t, action: () => {
+          if (t === own) delete this.spec.type; else this.spec.type = t;
+          this.rebuild();
+        } });
+      }
+      items.push('-');
+    }
     items.push({ header: 'Time grouping' });
     for (const g of ['average', 'max', 'min', 'sum']) {
       items.push({ label: g, on: (this.spec.group || 'average') === g, action: () => { this.spec.group = g; this.update(true); } });
@@ -131,6 +145,13 @@ export class VChart {
   }
 
   titleText() { return this.titleEl.textContent; }
+
+  // type is how the chart is drawn: the user's choice, else the chart's own.
+  // A heatmap needs at least two rows.
+  type(resp) {
+    const t = this.spec.type || resp.chart_type || 'line';
+    return t === 'heatmap' && (resp.series || []).length < 2 ? 'line' : t;
+  }
 
   mount(parent) { parent.append(this.el); return this; }
 
@@ -207,7 +228,10 @@ export class VChart {
       if (this.hidden.has(se.id)) continue;
       for (const v of se.values) if (v != null && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
     }
-    if (resp.chart_type === 'stacked') {
+    const type = this.type(resp);
+    if (type === 'heatmap') {
+      maxAbs = heatMax(resp);
+    } else if (type === 'stacked') {
       // the stack's top, not a single series, sets the scale
       let top = 0;
       for (let i = 0; i < resp.times.length; i++) {
@@ -220,7 +244,7 @@ export class VChart {
     this.scale = resp.units === 'seconds' ? { label: 'seconds', div: 1 } : unitScale(resp.units, maxAbs);
     this.meta(resp);
 
-    const sig = series.map(s => s.id).join('\u0001') + '|' + resp.chart_type + '|' + [...this.hidden].join(',');
+    const sig = series.map(s => s.id).join('\u0001') + '|' + type + '|' + [...this.hidden].join(',');
     if (sig !== this.sig || !this.u) {
       // Initial hidden state comes from the dimension definition.
       if (!this.sig) for (const se of series) if (se.hidden) this.hidden.add(se.id);
@@ -234,7 +258,13 @@ export class VChart {
   data(resp) {
     const div = this.scale.div || 1;
     const out = [resp.times];
-    const stacked = resp.chart_type === 'stacked';
+    if (this.type(resp) === 'heatmap') {
+      // cells are drawn by drawHeat; uPlot keeps the axes, cursor and zoom
+      this.heatMax = heatMax(resp);
+      out.push(resp.times.map(() => null));
+      return out;
+    }
+    const stacked = this.type(resp) === 'stacked';
     const acc = stacked ? new Array(resp.times.length).fill(0) : null;
     for (const se of resp.series) {
       const vals = se.values.map(v => v == null ? null : v / div);
@@ -253,7 +283,8 @@ export class VChart {
   create(resp) {
     if (this.u) { this.u.destroy(); this.u = null; }
     this.plotEl.replaceChildren();
-    const type = resp.chart_type;
+    const type = this.type(resp);
+    if (type === 'heatmap') return this.createHeatmap(resp);
     const stacked = type === 'stacked';
     const grid = cssVar('--grid'), axis = cssVar('--text-tertiary');
     const font = '11px ' + cssVar('--font');
@@ -317,7 +348,59 @@ export class VChart {
       },
     };
     this.u = new uPlot(opts, this.data(resp), this.plotEl);
-    this.sig = resp.series.map(s => s.id).join('\u0001') + '|' + resp.chart_type + '|' + [...this.hidden].join(',');
+    this.afterCreate(resp);
+  }
+
+  // createHeatmap draws one row per dimension, bottom to top in dimension
+  // order (the first bucket at the bottom), with uPlot handling time, the
+  // cursor and zooming as for any chart.
+  createHeatmap(resp) {
+    const self = this;
+    const rows = resp.series.length;
+    const grid = cssVar('--grid'), axis = cssVar('--text-tertiary');
+    const font = '11px ' + cssVar('--font');
+    this.heatColors = heatColors(document.documentElement.dataset.theme === 'dark');
+    const names = resp.series.map(se => se.name);
+    const longest = names.reduce((m, n) => Math.max(m, String(n).length), 0);
+    const opts = {
+      width: Math.max(100, this.plotEl.clientWidth),
+      height: this.opts.height || 180,
+      padding: [12, 6, 0, 0],
+      legend: { show: false },
+      cursor: {
+        sync: { key: 'vitals', setSeries: false },
+        drag: { x: true, y: false, setScale: false },
+        points: { show: false },
+      },
+      scales: {
+        x: { time: true, range: () => [self.resp.after, self.resp.before] },
+        y: { auto: false, range: [0, rows] },
+      },
+      axes: [
+        { stroke: axis, font, grid: { stroke: grid, width: 1 }, ticks: { show: false }, space: 70, gap: 4 },
+        { stroke: axis, font, grid: { show: false }, ticks: { show: false }, gap: 4,
+          size: Math.min(110, Math.max(40, longest * 6.5 + 10)),
+          splits: u => rowLabels(u, rows),
+          values: (u, splits) => splits.map(v => names[Math.floor(v)] ?? '') },
+      ],
+      series: [{}, { label: 'cells', stroke: 'transparent', points: { show: false } }],
+      hooks: {
+        setCursor: [u => self.onCursor(u)],
+        setSelect: [u => self.onSelect(u)],
+        drawAxes: [u => drawHeat(u, self.resp, self.heatColors, self.heatMax), u => self.drawHighlight(u)],
+        draw: [u => self.drawAnomalies(u)],
+      },
+    };
+    this.u = new uPlot(opts, this.data(resp), this.plotEl);
+    this.afterCreate(resp);
+    const over = this.u.over;
+    over.removeAttribute('title'); // the cell tooltip takes its place
+    over.addEventListener('mouseenter', () => { this.hovering = true; });
+    over.addEventListener('mouseleave', () => { this.hovering = false; tip.hide(); });
+  }
+
+  afterCreate(resp) {
+    this.sig = resp.series.map(s => s.id).join('\u0001') + '|' + this.type(resp) + '|' + [...this.hidden].join(',');
     const over = this.u.over;
     over.addEventListener('mousedown', e => { this.dragging = true; this.shift = e.shiftKey; });
     over.addEventListener('dblclick', () => { setHighlight(null); resetLive(); });
@@ -383,15 +466,51 @@ export class VChart {
     const t = this.resp.times[idx];
     const ar = this.resp.anomaly_rate && this.resp.anomaly_rate[idx];
     this.hoverEl.textContent = fmtTime(t, S.time.after < -86400 || S.time.after > 0) + (ar > 0 ? ` · anomaly ${fmtNum(ar, 0)}%` : '');
+    if (this.type(this.resp) === 'heatmap') this.heatTip(u, idx);
+  }
+
+  // heatTip names the cell under the pointer: bucket, value and its share of
+  // that interval.
+  heatTip(u, idx) {
+    const r = this.resp;
+    if (!this.hovering || u.cursor.top == null || u.cursor.top < 0) { tip.hide(); return; }
+    const j = Math.floor(u.posToVal(u.cursor.top, 'y'));
+    const se = r.series[j];
+    if (!se) { tip.hide(); return; }
+    const v = se.values[idx];
+    let total = 0;
+    for (const s2 of r.series) if (s2.values[idx] > 0) total += s2.values[idx];
+    const div = (this.scale && this.scale.div) || 1;
+    const unit = unitLabel(r.units, this.scale && this.scale.label);
+    const lv = heatLevel(v, this.heatMax);
+    const box = u.over.getBoundingClientRect();
+    tip.show(box.left + u.cursor.left, box.top + u.cursor.top, h('div', null,
+      h('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } },
+        h('span', { class: 'sw', style: { background: lv < 0 ? 'transparent' : this.heatColors[lv], border: '1px solid var(--border)', width: '10px', height: '10px', display: 'inline-block', borderRadius: '2px' } }),
+        h('b', null, se.name)),
+      h('div', null, v == null ? 'no data' : fmtNum(v / div) + ' ' + unit + (total > 0 && v != null ? ` · ${fmtNum(v / total * 100, 1)}% of this interval` : '')),
+      h('div', { class: 'faint' }, fmtTime(r.times[idx], true))));
   }
 
   renderLegend() {
     const r = this.resp;
     this.legendItems = [];
     if (!r || !r.series) { this.legendEl.replaceChildren(); return; }
+    if (this.type(r) === 'heatmap' && this.heatColors) {
+      // a heatmap's key is its color scale, not a list of series
+      const div = (this.scale && this.scale.div) || 1;
+      const cols = this.heatColors;
+      const stops = [0, 0.25, 0.5, 0.75, 1].map(p => cols[Math.round(p * (cols.length - 1))]);
+      this.legendEl.replaceChildren(h('span', { class: 'heatkey', title: 'Color follows the square root of the value, so small counts stay visible' },
+        h('span', null, '0'),
+        h('span', { class: 'ramp', style: { background: `linear-gradient(90deg, ${stops.join(', ')})` } }),
+        h('span', null, fmtNum((this.heatMax || 0) / div) + ' ' + unitLabel(r.units, this.scale && this.scale.label)),
+        h('span', { class: 'faint' }, ` · ${r.series.length} rows, ${r.series[0].name} at the bottom`)));
+      return;
+    }
     const items = r.series.map((se, i) => {
       const st = seriesStyle(i);
-      if (r.chart_type === 'stacked') st.dash = false; // fills carry identity in stacks
+      if (this.type(r) === 'stacked') st.dash = false; // fills carry identity in stacks
       const v = h('span', { class: 'v' });
       const li = h('span', {
         class: 'li' + (this.hidden.has(se.id) ? ' off' : ''),
@@ -407,7 +526,7 @@ export class VChart {
 
   renderValues(idx) {
     const r = this.resp;
-    if (!r || !this.legendItems) return;
+    if (!r || !this.legendItems || !this.legendItems.length) return;
     const div = (this.scale && this.scale.div) || 1;
     const unit = r.units === 'percentage' ? '%' : '';
     r.series.forEach((se, i) => {

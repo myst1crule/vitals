@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -236,6 +237,10 @@ func (p *Prometheus) Collect(b *Batch) error {
 				continue
 			}
 		}
+		if f.typ == "histogram_bucket" {
+			p.collectHistogram(b, jid, name, f)
+			continue
+		}
 		id := "prometheus_" + jid + "." + sanitize(name)
 		c := p.charts[id]
 		if c == nil {
@@ -295,4 +300,150 @@ func (p *Prometheus) Collect(b *Batch) error {
 		}
 	}
 	return nil
+}
+
+// collectHistogram draws each histogram of a family as a heatmap: one chart
+// per label set (other than "le"), one dimension per bucket. Prometheus
+// buckets are cumulative; each dimension holds only the observations that
+// fell into its own bucket, so the rows of the heatmap add up to the total.
+func (p *Prometheus) collectHistogram(b *Batch, jid, name string, f *promFamily) {
+	type bucket struct {
+		le    string
+		bound float64
+		v     float64
+	}
+	groups := map[string][]bucket{}
+	var order []string
+	for _, s := range f.samples {
+		le, rest := "", []string{}
+		for _, kv := range splitLabels(s.labels) {
+			if strings.HasPrefix(kv, "le=") {
+				le = kv[3:]
+			} else {
+				rest = append(rest, kv)
+			}
+		}
+		bound, err := strconv.ParseFloat(le, 64)
+		if le == "" || err != nil {
+			continue
+		}
+		key := strings.Join(rest, ",")
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], bucket{le: le, bound: bound, v: s.value})
+	}
+	base := strings.TrimSuffix(name, "_bucket")
+	title := f.help
+	if title == "" {
+		title = base
+	}
+	fam := base
+	if i := strings.IndexByte(base, '_'); i > 0 {
+		fam = base[:i]
+	}
+	for _, key := range order {
+		bs := groups[key]
+		sort.Slice(bs, func(i, j int) bool { return bs[i].bound < bs[j].bound })
+		id := "prometheus_" + jid + "." + sanitize(base) + "_histogram"
+		t := title
+		if key != "" {
+			id += "_" + sanitize(key)
+			t += " (" + key + ")"
+		}
+		c := p.charts[id]
+		if c == nil {
+			if p.series+len(bs) > p.job.MaxSeries {
+				continue
+			}
+			c = &model.ChartDef{ID: id, Title: t, Units: "observations/s", Section: p.job.Name, Family: fam, Context: "prometheus." + base + "_histogram",
+				Type: "heatmap", Priority: 70000 + f.order, UpdateEvery: p.job.Every, Plugin: "prometheus", Module: p.job.Name}
+			p.charts[id] = c
+		}
+		known := map[string]bool{}
+		for _, d := range c.Dims {
+			known[d.ID] = true
+		}
+		vals := make(map[string]float64, len(bs))
+		added := false
+		prev := 0.0
+		for _, bk := range bs {
+			if !known[bk.le] {
+				if p.series >= p.job.MaxSeries {
+					continue
+				}
+				p.series++
+				known[bk.le] = true
+				added = true
+				c.Dims = append(c.Dims, model.DimDef{ID: bk.le, Name: bucketName(bk.le, bk.bound, base), Algorithm: model.AlgIncremental, Multiplier: 1, Divisor: 1})
+			}
+			vals[bk.le] = math.Max(0, bk.v-prev)
+			prev = bk.v
+		}
+		if added {
+			sort.SliceStable(c.Dims, func(i, j int) bool { return leBound(c.Dims[i].ID) < leBound(c.Dims[j].ID) })
+		}
+		if len(c.Dims) > 0 {
+			b.Emit(c, vals)
+		}
+	}
+}
+
+// splitLabels splits a normalized "k=v,k2=v2" label set; a comma inside a
+// value stays with its value.
+func splitLabels(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if len(out) > 0 && !strings.Contains(part, "=") {
+			out[len(out)-1] += "," + part
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func leBound(le string) float64 {
+	v, err := strconv.ParseFloat(le, 64)
+	if err != nil {
+		return math.Inf(1)
+	}
+	return v
+}
+
+// bucketName labels a bucket by its upper bound, in the histogram's unit
+// when the metric name gives it (Prometheus' _seconds and _bytes).
+func bucketName(le string, bound float64, metric string) string {
+	if math.IsInf(bound, 1) {
+		return "+Inf"
+	}
+	switch {
+	case strings.HasSuffix(metric, "_seconds"):
+		switch {
+		case bound == 0:
+			return "0"
+		case bound < 1e-3:
+			return strconv.FormatFloat(bound*1e6, 'g', 4, 64) + "µs"
+		case bound < 1:
+			return strconv.FormatFloat(bound*1e3, 'g', 4, 64) + "ms"
+		case bound < 60:
+			return strconv.FormatFloat(bound, 'g', 4, 64) + "s"
+		default:
+			return strconv.FormatFloat(bound/60, 'g', 4, 64) + "min"
+		}
+	case strings.HasSuffix(metric, "_bytes"):
+		for _, u := range []struct {
+			n string
+			f float64
+		}{{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}} {
+			if bound >= u.f {
+				return strconv.FormatFloat(bound/u.f, 'g', 4, 64) + " " + u.n
+			}
+		}
+		return strconv.FormatFloat(bound, 'g', 4, 64) + " B"
+	}
+	return le
 }
