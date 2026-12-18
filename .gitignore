@@ -2,3 +2,4 @@
 /data/
 *.vdb
 .DS_Store
+.env

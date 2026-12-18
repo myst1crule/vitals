@@ -1,0 +1,8 @@
+# Kept out of the image build: secrets in .env, local data and builds,
+# and files the build does not use.
+.env
+.git
+/vitals
+/data/
+*.vdb
+docs/

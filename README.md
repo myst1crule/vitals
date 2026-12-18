@@ -59,16 +59,87 @@ Config lives in `/etc/vitals/vitals.yaml` (start from [`vitals.example.yaml`](vi
 
 ### Docker
 
+The repository has a [`compose.yaml`](compose.yaml) that builds the image and monitors the machine Docker runs on:
+
+```sh
+git clone https://github.com/myst1crule/vitals && cd vitals
+docker compose up -d
+docker compose logs vitals        # shows the admin password at first start
+```
+
+```yaml
+services:
+  vitals:
+    image: vitals
+    build:
+      context: .
+      args:
+        NETDATA_PLUGINS: ${NETDATA_PLUGINS:-}   # Netdata's collectors: "all", "go.d,python.d"... (plugin pack)
+    container_name: vitals
+    restart: unless-stopped
+    network_mode: host      # the host's network, processes and hostname,
+    pid: host               # so Vitals reports the machine and not the container
+    uts: host
+    cap_add:
+      - SYS_PTRACE          # per-process disk I/O and open files of every user's processes
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # container names (gives Vitals the Docker API)
+      - vitals-data:/var/lib/vitals
+      # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro     # your own configuration
+      # - ./health.d:/etc/vitals/health.d:ro           # your own alerts
+      # - ./netdata:/opt/vitals/netdata/etc/netdata    # Netdata collector jobs
+    environment:
+      VITALS_STREAM_DESTINATION: ${VITALS_STREAM_DESTINATION:-}
+      VITALS_STREAM_API_KEY: ${VITALS_STREAM_API_KEY:-}
+      VITALS_NETDATA_API_LISTEN: ${VITALS_NETDATA_API_LISTEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+volumes:
+  vitals-data:
+```
+
+Settings go in a `.env` file next to `compose.yaml`, so the file itself never needs editing; all of them are optional. Apply changes with `docker compose up -d` (add `--build` after changing `NETDATA_PLUGINS` or pulling a new version).
+
+```sh
+# .env
+NETDATA_PLUGINS=go.d                           # build with Netdata's go.d collectors
+VITALS_STREAM_DESTINATION=parent.example:19990 # stream to a parent (several: space separated)
+VITALS_STREAM_API_KEY=a-long-random-key
+VITALS_NETDATA_API_LISTEN=:19999               # Netdata's API on Netdata's port
+ANTHROPIC_API_KEY=sk-ant-...                   # the AI assistant (or set it in Settings → AI)
+```
+
+For anything else, such as making the node a parent, copy [`packaging/docker/vitals.yaml`](packaging/docker/vitals.yaml) (it points the collectors at the host's `/proc` and `/sys`) to `./vitals.yaml`, add your settings and uncomment its line in `compose.yaml`:
+
+```yaml
+# vitals.yaml for a parent
+data_dir: /var/lib/vitals
+collectors:
+  proc_root: /host/proc
+  sys_root: /host/sys
+  plugin_dirs: [/etc/vitals/plugins.d]
+health:
+  config_dirs: [/etc/vitals/health.d]
+stream:
+  accept_api_keys: ["a-long-random-key"]
+```
+
+Without Compose:
+
 ```sh
 docker build -t vitals .
-docker run -d --name vitals --pid=host --network=host \
+docker run -d --name vitals --restart unless-stopped \
+  --network=host --pid=host --uts=host --cap-add=SYS_PTRACE \
   -v /proc:/host/proc:ro -v /sys:/host/sys:ro -v /etc/os-release:/host/etc/os-release:ro \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v vitals-data:/var/lib/vitals \
-  -e VITALS_HOSTNAME="$(hostname)" vitals
+  vitals
 ```
 
-`VITALS_STREAM_DESTINATION` and `VITALS_STREAM_API_KEY` turn a container into a child of a parent.
+The same variables work with `-e`, such as `-e VITALS_STREAM_DESTINATION=parent.example:19990 -e VITALS_STREAM_API_KEY=a-long-random-key` to make the container a child of a parent. `-e VITALS_HOSTNAME=name` overrides the node's name.
 
 ### Command line
 
@@ -320,7 +391,7 @@ sudo ./packaging/netdata-plugins.sh --only go.d,python.d # just these (or: sudo 
 sudo ./packaging/netdata-plugins.sh                      # all of them; add a version to pin one, e.g. v2.13.0
 ```
 
-This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, `docker build --build-arg NETDATA_PLUGINS=go.d .` (or `=all`) builds an image with the plugins inside. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
+This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, set `NETDATA_PLUGINS=go.d` (or `all`) in the `.env` file next to [`compose.yaml`](compose.yaml) and run `docker compose up -d --build`, or run `docker build --build-arg NETDATA_PLUGINS=go.d .`; the image then has the plugins inside. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
 
 | Plugin | What it collects | Size |
 |---|---|---|

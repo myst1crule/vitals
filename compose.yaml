@@ -1,0 +1,56 @@
+# Vitals with Docker Compose, monitoring the machine it runs on.
+#
+#   docker compose up -d                 build the image and start
+#   docker compose logs vitals           the admin password is printed at first start
+#   git pull && docker compose up -d --build     update
+#
+# The dashboard is on http://<host>:19990/. Settings below that read ${...} come
+# from a .env file next to this one (see the README); they can all stay unset.
+
+services:
+  vitals:
+    image: vitals
+    build:
+      context: .
+      args:
+        # Netdata's collectors, downloaded from Netdata's releases while
+        # building: "all", or a list such as "go.d,python.d". Empty: Vitals'
+        # own collectors only.
+        NETDATA_PLUGINS: ${NETDATA_PLUGINS:-}
+    container_name: vitals
+    restart: unless-stopped
+
+    # The host's network, processes and hostname, so Vitals reports the
+    # machine and not the container.
+    network_mode: host
+    pid: host
+    uts: host
+    cap_add:
+      - SYS_PTRACE # per-process disk I/O and open files of every user's processes
+
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      # Container names on the cgroup charts. This gives Vitals the Docker API;
+      # remove the line if you don't need the names.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - vitals-data:/var/lib/vitals
+      # Your own configuration, alerts and collector settings: create the file
+      # or directory, then uncomment its line.
+      # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro      # start from packaging/docker/vitals.yaml
+      # - ./health.d:/etc/vitals/health.d:ro
+      # - ./netdata:/opt/vitals/netdata/etc/netdata     # Netdata collector jobs (go.d/*.conf...)
+
+    environment:
+      # Stream to one or more parents (streaming in the README).
+      VITALS_STREAM_DESTINATION: ${VITALS_STREAM_DESTINATION:-}
+      VITALS_STREAM_API_KEY: ${VITALS_STREAM_API_KEY:-}
+      # Netdata's API on Netdata's port, such as ":19999", for tools that
+      # expect Netdata. It is always on the dashboard port under /netdata/.
+      VITALS_NETDATA_API_LISTEN: ${VITALS_NETDATA_API_LISTEN:-}
+      # The AI assistant's key; it can also be set in Settings -> AI.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+volumes:
+  vitals-data:
