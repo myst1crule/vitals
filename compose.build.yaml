@@ -1,0 +1,15 @@
+# Build the image from this checkout instead of pulling it, for example with
+# Netdata's collectors (the plugin pack):
+#
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#
+# NETDATA_PLUGINS in .env picks the collectors: "all", or a list such as
+# "go.d,python.d". Empty: Vitals' own collectors only.
+
+services:
+  vitals:
+    image: vitals:local
+    build:
+      context: .
+      args:
+        NETDATA_PLUGINS: ${NETDATA_PLUGINS:-}

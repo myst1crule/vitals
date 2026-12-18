@@ -1,22 +1,21 @@
-# Vitals with Docker Compose, monitoring the machine it runs on.
+# Vitals with Docker Compose, monitoring the machine it runs on. Paste it into
+# Portainer (Stacks -> Add stack -> Web editor) or run it with
 #
-#   docker compose up -d                 build the image and start
+#   docker compose up -d                 start (pulls the image)
 #   docker compose logs vitals           the admin password is printed at first start
-#   git pull && docker compose up -d --build     update
+#   docker compose pull && docker compose up -d     update
+#
+# The image is built from this repository for x86-64 and 64-bit ARM on every
+# change. To build it yourself instead, for example with Netdata's
+# collectors, see compose.build.yaml.
 #
 # The dashboard is on http://<host>:19990/. Settings below that read ${...} come
-# from a .env file next to this one (see the README); they can all stay unset.
+# from a .env file next to this one, or Portainer's environment variables;
+# they can all stay unset.
 
 services:
   vitals:
-    image: vitals
-    build:
-      context: .
-      args:
-        # Netdata's collectors, downloaded from Netdata's releases while
-        # building: "all", or a list such as "go.d,python.d". Empty: Vitals'
-        # own collectors only.
-        NETDATA_PLUGINS: ${NETDATA_PLUGINS:-}
+    image: ${VITALS_IMAGE:-ghcr.io/myst1crule/vitals:latest}
     container_name: vitals
     restart: unless-stopped
 
@@ -37,7 +36,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - vitals-data:/var/lib/vitals
       # Your own configuration, alerts and collector settings: create the file
-      # or directory, then uncomment its line.
+      # or directory, then uncomment its line. In Portainer, use full paths on
+      # the host, such as /opt/vitals/vitals.yaml.
       # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro      # start from packaging/docker/vitals.yaml
       # - ./health.d:/etc/vitals/health.d:ro
       # - ./netdata:/opt/vitals/netdata/etc/netdata     # Netdata collector jobs (go.d/*.conf...)
