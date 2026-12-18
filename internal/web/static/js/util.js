@@ -195,6 +195,9 @@ export function fmtSpan(sec) {
 
 export function toast(msg, isErr) {
   const t = h('div', { class: 'toast' + (isErr ? ' err' : '') }, msg);
+  // stack on top of the toasts still showing
+  const below = [...document.querySelectorAll('.toast')].reduce((y, x) => Math.max(y, window.innerHeight - x.getBoundingClientRect().top), 0);
+  if (below) t.style.bottom = (below + 8) + 'px';
   document.body.append(t);
   setTimeout(() => t.remove(), isErr || msg instanceof Node ? 5000 : 2500);
 }
@@ -202,6 +205,7 @@ export function toast(msg, isErr) {
 export function modal(title, body, buttons, opts = {}) {
   return new Promise(resolve => {
     const close = v => { ov.remove(); document.removeEventListener('keydown', onKey); resolve(v); };
+    if (opts.ref) opts.ref.close = close;
     const onKey = e => { if (e.key === 'Escape') close(null); };
     const foot = h('div', { class: 'foot' });
     for (const b of buttons || [{ label: 'Close', value: null }]) {
@@ -289,4 +293,20 @@ export function localInput(ts) {
   const d = new Date(ts * 1000);
   const p = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// floatTip is a tooltip that follows the pointer (for SVG and bar charts).
+export function floatTip() {
+  let el = null;
+  return {
+    show(x, y, content) {
+      if (!el) { el = h('div', { class: 'vtip' }); document.body.append(el); }
+      el.replaceChildren(content);
+      const r = el.getBoundingClientRect();
+      const left = x + 14 + r.width > innerWidth ? x - 14 - r.width : x + 14;
+      const top = Math.min(innerHeight - r.height - 6, Math.max(6, y - r.height / 2));
+      el.style.left = Math.max(6, left) + 'px'; el.style.top = top + 'px';
+    },
+    hide() { el?.remove(); el = null; },
+  };
 }

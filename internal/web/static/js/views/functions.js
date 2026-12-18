@@ -1,8 +1,9 @@
 // Functions: live tables executed on a node (processes, connections, logs, services, mounts),
 // plus the functions external plugins register (go.d, apps, systemd-journal, ...).
 
-import { h, api, qs, icon, fmtNum, fmtTime, fmtDuration, fmtUnits, debounce } from '../util.js';
+import { h, api, qs, icon, fmtNum, fmtTime, fmtDuration, fmtUnits, debounce, seriesStyle, floatTip } from '../util.js';
 import { S, on, nodeName } from '../state.js';
+import { logExplorer } from './logs.js';
 
 const AUTO = { processes: 5, 'network-connections': 5, 'systemd-services': 15, 'mount-points': 15 };
 
@@ -16,6 +17,10 @@ export default function functionsView(root, params) {
   let gen = 0;
   const facetSel = {};
   const selArgs = {}; // function -> { selector id: value }
+  const chartPick = {}; // function -> [[chart id, group-by id], ...]
+  const chartsEl = h('div', { class: 'fcharts' });
+  const tip = floatTip();
+  let explorer = null;
   const selEl = h('div', { class: 'row wrap mb' });
 
   const nodeSel = h('select', { onchange: () => { host = nodeSel.value; loadList(); } });
@@ -26,13 +31,25 @@ export default function functionsView(root, params) {
   const info = h('span', { class: 'faint' });
   const autoChk = h('input', { type: 'checkbox', checked: true, onchange: () => schedule() });
   const box = h('div', { class: 'card' });
+  const toolbar = h('div', { class: 'row mb' }, filter, h('span', { class: 'grow' }), info, h('label', { class: 'check' }, autoChk, 'Auto-refresh'),
+    h('button', { class: 'btn sm', onclick: () => run() }, icon('refresh'), 'Refresh'));
+  const logsBox = h('div', { class: 'hidden' });
   root.append(
     h('div', { class: 'page-head' }, h('h1', null, 'Functions'), h('span', { class: 'sub' }, 'Live data pulled from the node on demand, for any node, through streaming parents.'),
       h('span', { class: 'grow' }), h('label', { class: 'field', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, 'Node', nodeSel)),
-    tabs, paramsEl, selEl,
-    h('div', { class: 'row mb' }, filter, h('span', { class: 'grow' }), info, h('label', { class: 'check' }, autoChk, 'Auto-refresh'),
-      h('button', { class: 'btn sm', onclick: () => run() }, icon('refresh'), 'Refresh')),
-    facetsEl, box);
+    tabs, paramsEl, selEl, toolbar, facetsEl, chartsEl, box, logsBox);
+
+  const isLogs = name => { const f = list.find(x => x.name === name); return !!f && (f.name === 'logs' || (f.tags || '').includes('logs')); };
+
+  // show displays the selected function: log functions open in the log explorer
+  function show() {
+    explorer?.destroy(); explorer = null;
+    const logs = isLogs(fname);
+    for (const el of [paramsEl, selEl, toolbar, facetsEl, chartsEl, box]) el.classList.toggle('hidden', logs);
+    logsBox.classList.toggle('hidden', !logs);
+    if (logs) { gen++; clearTimeout(timer); logsBox.replaceChildren(); explorer = logExplorer(logsBox, { host, fname }); return; }
+    run();
+  }
 
   function renderNodes() {
     nodeSel.replaceChildren(...S.nodes.filter(n => n.functions || n.local).map(n => h('option', { value: n.guid, selected: n.guid === host }, n.hostname + (n.online ? '' : ' (offline)'))));
@@ -45,7 +62,7 @@ export default function functionsView(root, params) {
     if (!list.find(f => f.name === fname) && list.length) fname = list[0].name;
     renderTabs();
     renderParams();
-    if (list.length) run();
+    if (list.length) show();
   }
 
   function renderTabs() {
@@ -157,16 +174,77 @@ export default function functionsView(root, params) {
         return desc ? -c : c;
       });
     }
+    drawCharts(t, rows, idx);
     const shown = rows.slice(0, 2000);
     box.replaceChildren(
       t.info ? h('div', { class: 'faint', style: { padding: '8px 10px' } }, t.info) : '',
       h('div', { class: 'table-wrap', style: { maxHeight: 'calc(100vh - 290px)', overflowY: 'auto' } }, h('table', { class: 't' },
-        h('thead', null, h('tr', null, cols.map(c => h('th', {
+        h('thead', null, h('tr', null, cols.map(c => c.type === 'hidden' || c.type === 'detail' ? null : h('th', {
           class: 'sortable ' + (['number', 'percent', 'duration'].includes(c.type) ? 'num' : ''),
           onclick: () => { if (sortKey === c.key) desc = !desc; else { sortKey = c.key; desc = c.type !== 'string'; } draw(); },
         }, c.label, c.unit && c.type !== 'number' ? ` (${c.unit})` : '', sortKey === c.key ? (desc ? ' ↓' : ' ↑') : '')))),
-        h('tbody', null, shown.map(r => h('tr', null, cols.map((c, i) => cell(c, r[i]))))))),
+        h('tbody', null, shown.map(r => h('tr', null, cols.map((c, i) => c.type === 'hidden' || c.type === 'detail' ? null : cell(c, r[i]))))))),
       rows.length > shown.length ? h('div', { class: 'faint', style: { padding: '8px 10px' } }, `Showing ${shown.length} of ${rows.length} rows; refine the filter to see more.`) : '');
+  }
+
+  // ---- function charts: numeric columns summed for each value of a group-by column ----
+  function drawCharts(t, rows, idx) {
+    const charts = t.charts || {};
+    const groups = (t.group_by || []).filter(g => idx[g.column] != null);
+    if (!Object.keys(charts).length || !groups.length) { chartsEl.replaceChildren(); return; }
+    if (!chartPick[t.name]) {
+      const defs = (t.default_charts || []).filter(d => charts[d[0]]);
+      chartPick[t.name] = (defs.length ? defs : [[Object.keys(charts)[0], groups[0].id]]).slice(0, 2).map(d => [...d]);
+    }
+    chartsEl.replaceChildren(...chartPick[t.name].map(pick => chartCard(t, rows, idx, pick, charts, groups)));
+  }
+
+  function chartCard(t, rows, idx, pick, charts, groups) {
+    const cid = charts[pick[0]] ? pick[0] : Object.keys(charts)[0];
+    const g = groups.find(x => x.id === pick[1]) || groups[0];
+    const ch = charts[cid];
+    const cols = (ch.columns || []).filter(c => idx[c] != null);
+    const gi = idx[g.column];
+    const agg = new Map();
+    for (const r of rows) {
+      const k = r[gi] == null || r[gi] === '' ? '(empty)' : String(r[gi]);
+      let a = agg.get(k);
+      if (!a) agg.set(k, a = new Array(Math.max(1, cols.length)).fill(0));
+      if (!cols.length) a[0]++;
+      else cols.forEach((c, j) => { const v = Number(r[idx[c]]); if (Number.isFinite(v)) a[j] += v; });
+    }
+    let items = [...agg.entries()].map(([k, a]) => ({ k, a, sum: a.reduce((x, y) => x + y, 0) })).sort((x, y) => y.sum - x.sum);
+    const TOP = 10;
+    if (items.length > TOP) {
+      const rest = items.slice(TOP - 1), a = new Array(rest[0].a.length).fill(0);
+      rest.forEach(it => it.a.forEach((v, j) => { a[j] += v; }));
+      items = items.slice(0, TOP - 1).concat([{ k: `${rest.length} others`, a, sum: a.reduce((x, y) => x + y, 0), other: true }]);
+    }
+    const max = Math.max(1e-9, ...items.map(it => it.sum));
+    const colDef = cols.length ? t.columns[idx[cols[0]]] : null;
+    const fmt = v => !colDef ? fmtNum(v, 0) : colDef.type === 'percent' ? fmtNum(v, 1) + '%' : colDef.unit ? fmtUnits(v, colDef.unit) : fmtNum(v);
+    const names = cols.length ? cols.map(c => t.columns[idx[c]].label) : ['Count'];
+    const colors = names.map((_, j) => seriesStyle(j).color);
+    const chartSel = h('select', { class: 'sm', onchange: () => { pick[0] = chartSel.value; draw(); } },
+      Object.entries(charts).map(([id, c]) => h('option', { value: id, selected: id === cid }, c.name)));
+    const groupSel = h('select', { class: 'sm', onchange: () => { pick[1] = groupSel.value; draw(); } },
+      groups.map(x => h('option', { value: x.id, selected: x.id === g.id }, x.name)));
+    const bars = items.map(it => {
+      const row = h('div', { class: 'br' }, h('span', { class: 'lbl' + (it.other ? ' faint' : ''), title: it.k }, it.k),
+        h('div', { class: 'track' }, it.a.map((v, j) => v > 0 ? h('div', { class: 'seg', style: { width: (v / max * 100) + '%', background: colors[j] } }) : null)),
+        h('span', { class: 'val' }, fmt(it.sum)));
+      const show = ev => tip.show(ev.clientX, ev.clientY, h('div', null, h('div', { class: 'tt-h' }, `${g.name}: ${it.k}`),
+        names.map((n, j) => h('div', { class: 'tt-r' }, h('span', { class: 'sw', style: { background: colors[j] } }), h('span', { class: 'grow' }, n), h('b', null, fmt(it.a[j])))),
+        names.length > 1 ? h('div', { class: 'tt-r tt-t' }, h('span', { class: 'grow' }, 'Total'), h('b', null, fmt(it.sum))) : ''));
+      row.addEventListener('mousemove', show);
+      row.addEventListener('mouseleave', () => tip.hide());
+      if (!it.other) row.addEventListener('click', () => { if (idx[g.column] != null && (t.facets || []).includes(g.column)) { facetSel[g.column] = it.k === '(empty)' ? '' : it.k; draw(); } });
+      return row;
+    });
+    return h('div', { class: 'card fchart' },
+      h('div', { class: 'head' }, h('b', null, ch.name, h('span', { class: 'faint' }, ' by ', g.name)), chartSel, groupSel),
+      names.length > 1 ? h('div', { class: 'lg' }, names.map((n, j) => h('span', null, h('i', { style: { background: colors[j] } }), n))) : '',
+      items.length ? h('div', { class: 'bars' }, bars) : h('div', { class: 'faint' }, 'No rows.'));
   }
 
   filter.oninput = debounce(draw, 120);
@@ -175,10 +253,10 @@ export default function functionsView(root, params) {
   return {
     update(p) {
       const n = p[0] || 'processes';
-      if (n !== fname) { fname = n; table = null; selEl.replaceChildren(); renderTabs(); renderParams(); run(); }
+      if (n !== fname) { fname = n; table = null; selEl.replaceChildren(); renderTabs(); renderParams(); show(); }
       return true;
     },
-    destroy() { gen++; clearTimeout(timer); unsubs.forEach(u => u()); },
+    destroy() { gen++; clearTimeout(timer); unsubs.forEach(u => u()); explorer?.destroy(); tip.hide(); },
   };
 }
 

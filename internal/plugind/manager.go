@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1156,6 +1157,26 @@ func (m *Manager) configCreated(s *session, c *ConfigEntity) {
 	c.Updated = time.Now().Unix()
 	m.configs[c.ID] = c
 	m.mu.Unlock()
+	if c.Type == "template" && c.supports("add") {
+		// give the plugin back the jobs users added to this module
+		for _, sc := range m.savedDyncfgs() {
+			if sc.Template != c.ID || sc.Update {
+				continue
+			}
+			if cur, exists := m.configEntity(sc.ID); exists && cur.Status != "orphan" {
+				continue // the plugin announced it already
+			}
+			sc := sc
+			go func() {
+				r, err := m.invoke(s, "config "+c.ID+" add "+sc.Name, sc.Payload, "application/json", accessAll, "role=admin,user=vitals,reason=restore", 2*time.Minute)
+				if err != nil {
+					log.Printf("plugins: %s: restoring job %s: %v", s.p.Name, sc.ID, err)
+				} else if r.Code >= 300 {
+					log.Printf("plugins: %s: restoring job %s: %s", s.p.Name, sc.ID, responseMessage(r))
+				}
+			}()
+		}
+	}
 	if !c.supports("enable") && !c.supports("disable") {
 		return
 	}
@@ -1163,7 +1184,20 @@ func (m *Manager) configCreated(s *session, c *ConfigEntity) {
 	if !enabled {
 		cmd = "disable"
 	}
+	var update *savedConfig
+	if sc, ok := m.loadDyncfg(c.ID); ok && sc.Update && c.Type == "job" && c.supports("update") && c.SourceType != "dyncfg" {
+		update = &sc // a job from a file that the user edited
+	}
 	go func() {
+		if update != nil {
+			r, err := m.invoke(s, "config "+c.ID+" update", update.Payload, "application/json", accessAll, "role=admin,user=vitals,reason=restore", 2*time.Minute)
+			if err == nil && r.Code >= 300 {
+				err = errors.New(responseMessage(r))
+			}
+			if err != nil {
+				log.Printf("plugins: %s: restoring the edited configuration of %s: %v", s.p.Name, c.ID, err)
+			}
+		}
 		r, err := m.invoke(s, "config "+c.ID+" "+cmd, nil, "", accessAll, "role=admin,user=vitals,reason=startup", 2*time.Minute)
 		msg := ""
 		if err != nil {
@@ -1199,8 +1233,11 @@ func (m *Manager) configDeleted(id string) {
 
 // ConfigCommand runs a dynamic configuration command (enable, disable,
 // restart, get, schema, userconfig, remove, update, add, test) on an entity.
-// enable/disable choices are remembered and replayed when the plugin restarts.
-func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string) (*Result, error) {
+// "add" (on a module template) needs the new job's name as an extra
+// argument; "test" may take one. As Netdata does, Vitals keeps the jobs
+// users add or edit and gives them back to the plugin when it restarts, and
+// remembers enable/disable choices.
+func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string, extra ...string) (*Result, error) {
 	m.mu.Lock()
 	c := m.configs[id]
 	var cc ConfigEntity
@@ -1218,15 +1255,38 @@ func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string) (*Re
 	if !supported {
 		return nil, fmt.Errorf("%s does not support %q", id, cmd)
 	}
-	var args string
-	if cmd == "add" {
-		args = ""
+	line := "config " + id + " " + cmd
+	name := ""
+	if len(extra) > 0 {
+		name = extra[0]
 	}
-	r, err := m.invoke(cc.sess, "config "+id+" "+cmd+args, payload, "application/json", accessAll, who, 2*time.Minute)
+	if cmd == "add" {
+		if !validJobName(name) {
+			return nil, errors.New("a job name is needed: letters, digits, '.', '-' and '_'")
+		}
+		if _, dup := m.configEntity(id + ":" + name); dup {
+			return nil, fmt.Errorf("a job named %q already exists", name)
+		}
+	}
+	if name != "" {
+		if !validJobName(name) {
+			return nil, fmt.Errorf("invalid name %q", name)
+		}
+		line += " " + name
+	}
+	var ctype string
+	if len(payload) > 0 {
+		ctype = "application/json"
+	}
+	r, err := m.invoke(cc.sess, line, payload, ctype, accessAll, who, 2*time.Minute)
 	if err != nil {
 		return nil, err
 	}
-	if r.Code >= 200 && r.Code < 300 && (cmd == "enable" || cmd == "disable") {
+	if r.Code < 200 || r.Code >= 300 {
+		return r, nil
+	}
+	switch cmd {
+	case "enable", "disable":
 		m.mu.Lock()
 		m.intent[id] = cmd == "enable"
 		if cur := m.configs[id]; cur != nil {
@@ -1237,8 +1297,114 @@ func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string) (*Re
 		}
 		m.mu.Unlock()
 		m.saveIntent()
+	case "add":
+		jobID := id + ":" + name
+		m.saveDyncfg(savedConfig{ID: jobID, Template: id, Name: name, Payload: payload, Plugin: cc.Plugin})
+		m.mu.Lock()
+		m.intent[jobID] = true
+		m.mu.Unlock()
+		m.saveIntent()
+	case "update":
+		m.saveDyncfg(savedConfig{ID: id, Template: templateOf(id), Name: lastPart(id), Payload: payload, Plugin: cc.Plugin, Update: true})
+	case "remove":
+		m.dropDyncfg(id)
+		m.mu.Lock()
+		delete(m.intent, id)
+		m.mu.Unlock()
+		m.saveIntent()
 	}
 	return r, nil
+}
+
+func (m *Manager) configEntity(id string) (ConfigEntity, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := m.configs[id]; c != nil {
+		return *c, true
+	}
+	return ConfigEntity{}, false
+}
+
+func validJobName(n string) bool {
+	if n == "" || len(n) > 120 {
+		return false
+	}
+	for _, r := range n {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func templateOf(id string) string {
+	if i := strings.LastIndexByte(id, ':'); i > 0 {
+		return id[:i]
+	}
+	return ""
+}
+
+func lastPart(id string) string { return id[strings.LastIndexByte(id, ':')+1:] }
+
+// savedConfig is a job a user added, or a job whose configuration a user
+// changed, through dynamic configuration.
+type savedConfig struct {
+	ID       string          `json:"id"`
+	Template string          `json:"template"`
+	Name     string          `json:"name"`
+	Plugin   string          `json:"plugin"`
+	Update   bool            `json:"update,omitempty"` // an edited job the plugin itself announces
+	Payload  json.RawMessage `json:"payload"`
+	Saved    int64           `json:"saved"`
+}
+
+func (m *Manager) dyncfgDir() string { return filepath.Join(m.opt.DataDir, "netdata", "dyncfg") }
+
+func (m *Manager) dyncfgPath(id string) string {
+	return filepath.Join(m.dyncfgDir(), url.PathEscape(id)+".json")
+}
+
+func (m *Manager) saveDyncfg(c savedConfig) {
+	if m.opt.DataDir == "" {
+		return
+	}
+	if old, ok := m.loadDyncfg(c.ID); ok && !old.Update {
+		c.Update = false // still a job the user added
+	}
+	c.Saved = time.Now().Unix()
+	b, _ := json.MarshalIndent(c, "", "  ")
+	os.MkdirAll(m.dyncfgDir(), 0o700)
+	tmp := m.dyncfgPath(c.ID) + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil { // payloads may hold passwords
+		os.Rename(tmp, m.dyncfgPath(c.ID))
+	}
+}
+
+func (m *Manager) dropDyncfg(id string) { os.Remove(m.dyncfgPath(id)) }
+
+func (m *Manager) loadDyncfg(id string) (savedConfig, bool) {
+	var c savedConfig
+	b, err := os.ReadFile(m.dyncfgPath(id))
+	if err != nil || json.Unmarshal(b, &c) != nil {
+		return c, false
+	}
+	return c, true
+}
+
+func (m *Manager) savedDyncfgs() []savedConfig {
+	ents, _ := os.ReadDir(m.dyncfgDir())
+	var out []savedConfig
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		var c savedConfig
+		if b, err := os.ReadFile(filepath.Join(m.dyncfgDir(), e.Name())); err == nil && json.Unmarshal(b, &c) == nil && c.ID != "" {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func responseMessage(r *Result) string {

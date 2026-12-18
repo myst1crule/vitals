@@ -54,6 +54,8 @@ type Config struct {
 		Apps       *bool                   `yaml:"apps"`
 		Cgroups    *bool                   `yaml:"cgroups"`
 		Sensors    *bool                   `yaml:"sensors"`
+		IdleJitter *bool                   `yaml:"idlejitter"`
+		TC         *bool                   `yaml:"tc"`
 		Autodetect *bool                   `yaml:"autodetect"`
 		AppsGroups []collectors.AppGroup   `yaml:"apps_groups"`
 		PluginDirs []string                `yaml:"plugin_dirs"`
@@ -93,6 +95,19 @@ type Config struct {
 
 	Exporting []export.Config `yaml:"exporting"`
 
+	// Logs configures the log explorer (the "logs" function).
+	Logs struct {
+		// Files are extra log files (globs) to offer, besides the systemd
+		// journal and the usual files under /var/log.
+		Files []string `yaml:"files"`
+		// MaxScan is the most entries one query reads (default 250000).
+		MaxScan int `yaml:"max_scan"`
+	} `yaml:"logs"`
+
+	// Statsd is a StatsD server compatible with Netdata's (enabled by
+	// default on 127.0.0.1:8125, UDP and TCP).
+	Statsd collectors.StatsdConfig `yaml:"statsd"`
+
 	// Plugins configures external collectors: Netdata's plugins (go.d,
 	// python.d, charts.d, ...) and custom ones speaking the same protocol.
 	Plugins plugind.Config `yaml:"plugins"`
@@ -126,6 +141,7 @@ func Default() *Config {
 	c.ML = ml.DefaultConfig()
 	c.Collectors.PluginDirs = []string{"/etc/vitals/plugins.d", "/usr/libexec/vitals/plugins.d"}
 	c.Health.Dirs = []string{"/etc/vitals/health.d"}
+	c.Statsd.ConfDirs = []string{"/etc/vitals/statsd.d"}
 	c.Stream.Replay = time.Hour
 	c.AI.Settings = ai.Defaults()
 	return c

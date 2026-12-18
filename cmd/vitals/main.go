@@ -23,6 +23,7 @@ import (
 	"vitals/internal/config"
 	"vitals/internal/engine"
 	"vitals/internal/export"
+	"vitals/internal/functions"
 	"vitals/internal/health"
 	"vitals/internal/ml"
 	"vitals/internal/notify"
@@ -240,7 +241,28 @@ func run(cfg *config.Config, cfgPath string) {
 		runner.Start(ctx, collectors.NewSensors(), time.Second)
 	}
 	runner.Start(ctx, collectors.NewAnomaly(eng), time.Second)
-	runner.Start(ctx, collectors.NewSelf(eng, runner), 5*time.Second)
+	functions.LogFiles = cfg.Logs.Files
+	if cfg.Logs.MaxScan > 0 {
+		functions.MaxLogScan = cfg.Logs.MaxScan
+	}
+	self := collectors.NewSelf(eng, runner)
+	runner.Start(ctx, self, 5*time.Second)
+	if config.On(c.IdleJitter, true) {
+		runner.Start(ctx, collectors.NewIdleJitter(), time.Second)
+	}
+	if config.On(c.TC, true) {
+		runner.StartAuto(ctx, collectors.NewTC(), time.Second)
+	}
+	var statsd *collectors.Statsd
+	if config.On(cfg.Statsd.Enabled, true) {
+		sc := cfg.Statsd
+		if user, stock := plugind.NetdataConfigDirs(&cfg.Plugins, cfg.Collectors.PluginDirs); stock != "" {
+			// Netdata's synthetic chart files first, so Vitals' own can replace them
+			sc.ConfDirs = append([]string{filepath.Join(stock, "statsd.d"), filepath.Join(user, "statsd.d")}, sc.ConfDirs...)
+		}
+		statsd = collectors.NewStatsd(sc)
+		runner.Start(ctx, statsd, time.Second)
+	}
 	for _, j := range c.Prometheus {
 		runner.Start(ctx, collectors.NewPrometheus(j), time.Second)
 	}
@@ -285,6 +307,27 @@ func run(cfg *config.Config, cfgPath string) {
 		ex := export.New(eng, x)
 		exporters = append(exporters, ex)
 		go ex.Run(ctx)
+	}
+	self.Src = collectors.SelfSources{
+		StoreErrs: store.Errors,
+		Web:       web.WebState,
+		Plugins: func() []collectors.PluginState {
+			var out []collectors.PluginState
+			for _, p := range plugins.Status() {
+				if p.Enabled {
+					out = append(out, collectors.PluginState{Name: p.Name, Running: p.State == "running"})
+				}
+			}
+			return out
+		},
+		Exporters: func() []collectors.ExportState {
+			var out []collectors.ExportState
+			for _, x := range exporters {
+				st := x.Stats()
+				out = append(out, collectors.ExportState{Name: st.Name, Cycle: st.Cycle, Buffered: float64(st.Buffered), Sent: float64(st.Sent), Lost: float64(st.Lost)})
+			}
+			return out
+		},
 	}
 	if sender != nil {
 		go sender.Run(ctx)
@@ -337,6 +380,9 @@ func run(cfg *config.Config, cfgPath string) {
 	hs.Shutdown(sctx)
 	scancel()
 	runner.Wait()
+	if statsd != nil {
+		statsd.Close()
+	}
 	plugins.Stop()
 	eng.SaveMeta(true)
 	store.Close()

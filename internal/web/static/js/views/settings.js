@@ -2,6 +2,7 @@
 
 import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce, clear } from '../util.js';
 import { S, can, VIEWER, MANAGER, ADMIN, nodeName } from '../state.js';
+import { jsonForm } from '../jsonform.js';
 
 const TABS = [
   ['notifications', 'Notifications', MANAGER],
@@ -318,6 +319,105 @@ async function plugins(el) {
     } catch (e) { toast(e.message, true); return null; }
   }
 
+  async function rawCmd(id, cmd, opts = {}) {
+    const q = { id, cmd };
+    if (opts.name) q.name = opts.name;
+    return api('plugins/config?' + new URLSearchParams(q), { method: 'POST', body: opts.payload });
+  }
+  const bodyMsg = r => r && r.body && typeof r.body === 'object' ? (r.body.error_message || r.body.errorMessage || r.body.message || '') : (typeof r?.body === 'string' ? r.body.slice(0, 300) : '');
+
+  // jobEditor adds a job to a module (template) or edits a job, with the
+  // form the plugin's JSON schema describes.
+  async function jobEditor(ent, mode) {
+    const has = c => (ent.commands || []).includes(c);
+    let schemaRes, current;
+    try {
+      [schemaRes, current] = await Promise.all([
+        has('schema') ? rawCmd(ent.id, 'schema') : null,
+        mode === 'edit' && has('get') ? rawCmd(ent.id, 'get') : null]);
+    } catch (e) { toast(e.message, true); return; }
+    const sb = schemaRes && schemaRes.status < 300 && typeof schemaRes.body === 'object' ? schemaRes.body : null;
+    const js = sb && (sb.jsonSchema || (sb.type || sb.properties ? sb : null));
+    const ui = (sb && sb.uiSchema) || {};
+    const value = current && current.status < 300 && typeof current.body === 'object' ? current.body : undefined;
+    let form, raw;
+    if (js) form = jsonForm(js, ui, value);
+    else raw = h('textarea', { rows: 16, class: 'mono', style: { width: '100%' } }, JSON.stringify(value || {}, null, 2));
+    const nameIn = h('input', { type: 'text', placeholder: 'e.g. local, web1, db-primary', pattern: '[A-Za-z0-9._-]+', oninput: () => nameIn.classList.remove('invalid') });
+    const out = h('div');
+    const payload = () => {
+      if (form) {
+        const errs = form.validate();
+        if (errs.length) { out.replaceChildren(); toast(`Please fix ${errs.length} field${errs.length > 1 ? 's' : ''}: ${errs[0]}`, true); return null; }
+        return form.value();
+      }
+      try { return JSON.parse(raw.value || '{}'); } catch (e) { toast('The configuration is not valid JSON: ' + e.message, true); return null; }
+    };
+    const name = () => {
+      const n = nameIn.value.trim();
+      if (mode === 'add' && !/^[A-Za-z0-9._-]+$/.test(n)) { nameIn.classList.add('invalid'); toast('Give the job a name: letters, digits, ".", "-" and "_"', true); return null; }
+      return n;
+    };
+    const module = ent.id.split(':').slice(mode === 'add' ? -1 : -2, mode === 'add' ? undefined : -1)[0];
+    const title = mode === 'add' ? `Add a ${module} job` : `Edit ${ent.id.split(':').slice(-1)[0]} (${module})`;
+    const body = h('div', null,
+      mode === 'add' ? h('label', { class: 'field mb' }, 'Job name', nameIn, h('span', { class: 'hint' }, `The job's id will be ${ent.id}:<name>.`)) : '',
+      ent.source_type && mode === 'edit' && ent.source_type !== 'dyncfg' ? h('p', { class: 'muted', style: { marginTop: 0 } },
+        `This job comes from ${ent.source_type === 'stock' ? 'the plugin\'s stock configuration' : 'a configuration file'}${ent.source ? ' (' + ent.source.replace(/^.*?file=/, '') + ')' : ''}. `,
+        'Saving here overrides it; Vitals keeps your version and gives it back to the plugin when it restarts.') : '',
+      form ? form.el : h('div', null, h('p', { class: 'muted' }, 'The plugin offers no form for this configuration; edit it as JSON.'), raw),
+      out);
+    const buttons = [{ label: 'Cancel', value: null }];
+    if (has('userconfig')) buttons.push({ label: 'Show as YAML', action: async () => {
+      const p = payload(); if (!p) return false;
+      try {
+        const r = await rawCmd(ent.id, 'userconfig', { payload: p, name: mode === 'add' ? (nameIn.value.trim() || 'test') : '' });
+        out.replaceChildren(r.status < 300 ? h('div', null, h('div', { class: 'faint mt' }, 'The same configuration in the plugin\'s file format:'), h('pre', { class: 'snippet' }, typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2)))
+          : h('div', { class: 'jf-err' }, bodyMsg(r) || 'HTTP ' + r.status));
+      } catch (e) { toast(e.message, true); }
+      return false;
+    } });
+    if (has('test')) buttons.push({ label: 'Test', action: async () => {
+      const p = payload(); if (!p) return false;
+      out.replaceChildren(h('div', { class: 'faint mt' }, 'Testing…'));
+      try {
+        const r = await rawCmd(ent.id, 'test', { payload: p, name: mode === 'add' ? (nameIn.value.trim() || '') : '' });
+        out.replaceChildren(h('div', { class: 'mt pill ' + (r.status < 300 ? 'st-clear' : 'st-critical') }, r.status < 300 ? 'Test passed: the collector can reach the source.' : 'Test failed: ' + (bodyMsg(r) || 'HTTP ' + r.status)));
+      } catch (e) { out.replaceChildren(h('div', { class: 'mt pill st-critical' }, e.message)); }
+      return false;
+    } });
+    buttons.push({ label: mode === 'add' ? 'Add job' : 'Save', cls: 'primary', action: async () => {
+      const n = name(); if (n === null) return false;
+      const p = payload(); if (!p) return false;
+      try {
+        const r = await rawCmd(ent.id, mode === 'add' ? 'add' : 'update', { payload: p, name: mode === 'add' ? n : '' });
+        if (r.status >= 300) { out.replaceChildren(h('div', { class: 'mt pill st-critical' }, (bodyMsg(r) || 'HTTP ' + r.status))); return false; }
+        toast(mode === 'add' ? `Added ${module} job ${n}` : 'Saved; the job restarts with the new configuration');
+        setTimeout(load, 1200);
+        return true;
+      } catch (e) { toast(e.message, true); return false; }
+    } });
+    modal(title, body, buttons, { wide: true, sticky: true });
+  }
+
+  // pickModule asks which module (template) a new job is for.
+  function pickModule() {
+    const tpls = (data.jobs || []).filter(j => j.type === 'template' && (j.commands || []).includes('add'));
+    if (!tpls.length) { toast('No plugin offers modules that jobs can be added to', true); return; }
+    const q = h('input', { type: 'search', placeholder: 'Find a module: nginx, mysql, redis…', style: { width: '100%' } });
+    const list = h('div', { class: 'jf-picker' });
+    const ref = {};
+    const close = () => ref.close && ref.close(null);
+    const draw = () => {
+      const f = q.value.trim().toLowerCase();
+      list.replaceChildren(...tpls.filter(t => !f || t.id.toLowerCase().includes(f)).map(t => h('button', { class: 'jf-pick', onclick: () => { close(); jobEditor(t, 'add'); } },
+        h('b', null, t.id.split(':').slice(-1)[0]), h('span', { class: 'faint' }, t.plugin + '.plugin'))));
+    };
+    q.oninput = draw;
+    draw();
+    return modal('Add a collector job', h('div', null, h('p', { class: 'muted', style: { marginTop: 0 } }, 'Choose what to monitor. The next step asks for its settings, with a test before saving.'), q, list), [{ label: 'Cancel', value: null }], { ref });
+  }
+
   function showLog(p) {
     modal(`${p.name}.plugin · recent log`, h('div', null,
       h('div', { class: 'kv mb' }, ['Path', h('code', null, p.path), 'Config directory', h('code', null, p.config_dir), 'Command', h('code', null, `${p.path} ${p.update_every}${p.command_options ? ' ' + p.command_options : ''}`),
@@ -364,7 +464,8 @@ async function plugins(el) {
     const module = j => { const parts = j.id.split(':'); return j.type === 'template' ? parts[parts.length - 1] : parts[parts.length - 2] || j.plugin; };
     jobsBox.replaceChildren(
       h('div', { class: 'row mb' }, h('h2', { style: { margin: 0 } }, 'Collector jobs'), h('span', { class: 'faint' }, `${all.filter(j => j.type === 'job').length} jobs`),
-        h('span', { class: 'grow' }), filter, stateSel, h('label', { class: 'check' }, tplChk, 'Show modules')),
+        h('span', { class: 'grow' }), filter, stateSel, h('label', { class: 'check' }, tplChk, 'Show modules'),
+        admin && all.some(j => j.type === 'template' && (j.commands || []).includes('add')) ? h('button', { class: 'btn primary sm', onclick: pickModule }, icon('plus'), 'Add job') : null),
       h('p', { class: 'muted', style: { marginTop: 0 } }, 'Jobs that plugins announce through dynamic configuration (go.d, ipmi, scripts.d and others). ',
         'Every job is enabled when its plugin announces it, as Netdata does; disabling one here is remembered across restarts.'),
       all.length ? (rows.length ? table(['Job', 'Module', 'Status', 'Source', ''], rows.map(j => h('tr', null,
@@ -373,12 +474,18 @@ async function plugins(el) {
         h('td', null, jobPill(j.enabled === false && j.status !== 'orphan' ? 'disabled' : j.status), j.message ? h('div', { class: 'faint', style: { fontSize: '11.5px', maxWidth: '300px' } }, j.message) : null),
         h('td', { class: 'wide muted', title: j.source }, [j.source_type, j.source].filter(Boolean).join(' · ')),
         h('td', { style: { whiteSpace: 'nowrap', textAlign: 'right' } }, admin && j.status !== 'orphan' ? [
-          (j.commands || []).includes('get') ? h('button', { class: 'btn sm', onclick: async () => {
+          j.type === 'template' && (j.commands || []).includes('add') ? h('button', { class: 'btn sm', onclick: () => jobEditor(j, 'add') }, icon('plus'), 'Add job') : null, ' ',
+          j.type !== 'template' && (j.commands || []).includes('update') ? h('button', { class: 'btn sm', onclick: () => jobEditor(j, 'edit') }, icon('edit'), 'Edit') : null, ' ',
+          j.type !== 'template' && !(j.commands || []).includes('update') && (j.commands || []).includes('get') ? h('button', { class: 'btn sm', onclick: async () => {
             const r = await runCmd(j.id, 'get');
             if (r && r.status < 300) modal('Configuration · ' + j.id, h('pre', { class: 'snippet', style: { maxHeight: '60vh' } }, typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2)), null, { wide: true });
           } }, 'Config') : null, ' ',
           (j.commands || []).includes('restart') && j.enabled !== false ? h('button', { class: 'btn sm', onclick: async () => { await runCmd(j.id, 'restart'); setTimeout(load, 1500); } }, 'Restart') : null, ' ',
-          h('button', { class: 'btn sm', onclick: async () => { await runCmd(j.id, j.enabled === false ? 'enable' : 'disable'); setTimeout(load, 800); } }, j.enabled === false ? 'Enable' : 'Disable'),
+          h('button', { class: 'btn sm', onclick: async () => { await runCmd(j.id, j.enabled === false ? 'enable' : 'disable'); setTimeout(load, 800); } }, j.enabled === false ? 'Enable' : 'Disable'), ' ',
+          (j.commands || []).includes('remove') ? h('button', { class: 'btn sm ghost', title: 'Remove this job', onclick: async () => {
+            if (!await confirmDialog('Remove job', `Remove ${j.id}? Its configuration is deleted.`, 'Remove')) return;
+            await runCmd(j.id, 'remove'); setTimeout(load, 800);
+          } }, icon('trash')) : null,
         ] : null)))) : h('div', { class: 'empty' }, 'No jobs match the filter.'))
         : h('div', { class: 'empty' }, 'No plugin has announced configurable jobs.'));
   }

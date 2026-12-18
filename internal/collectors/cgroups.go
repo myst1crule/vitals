@@ -52,8 +52,29 @@ type cgroupInfo struct {
 	path  string
 	name  string
 	kind  cgroupKind
-	ctype string // docker, podman, lxc, kubepods, machine
+	ctype string // docker, podman, lxc, kubernetes, vm
 	image string
+	pod   string // Kubernetes pod UID
+	qos   string // Kubernetes QoS class
+}
+
+// podUID extracts the pod UID from a slice like kubepods-burstable-pod1234_5678.slice.
+func podUID(slice string) string {
+	i := strings.LastIndex(slice, "-pod")
+	if i < 0 {
+		return ""
+	}
+	return strings.ReplaceAll(strings.TrimSuffix(slice[i+4:], ".slice"), "_", "-")
+}
+
+func podQoS(rel string) string {
+	switch {
+	case strings.Contains(rel, "kubepods-burstable"):
+		return "burstable"
+	case strings.Contains(rel, "kubepods-besteffort"):
+		return "besteffort"
+	}
+	return "guaranteed"
 }
 
 var (
@@ -92,7 +113,7 @@ func (c *Cgroups) discover() []cgroupInfo {
 			return filepath.SkipDir
 		case reCri.MatchString(base):
 			id := reCri.FindStringSubmatch(base)[1]
-			out = append(out, cgroupInfo{path: p, name: id[:12], kind: cgContainer, ctype: "kubernetes"})
+			out = append(out, cgroupInfo{path: p, name: id[:12], kind: cgContainer, ctype: "kubernetes", pod: podUID(parent), qos: podQoS(rel)})
 			return filepath.SkipDir
 		case strings.HasPrefix(base, "lxc.payload."):
 			out = append(out, cgroupInfo{path: p, name: strings.TrimPrefix(base, "lxc.payload."), kind: cgContainer, ctype: "lxc"})
@@ -123,9 +144,14 @@ func readKVFile(path string) map[string]float64 {
 
 type cgStats struct {
 	cpuUser, cpuSys, throttled, throttledUs float64
-	mem, memMax, anon, file, kernel         float64
+	periods                                 float64
+	cpuLimit                                float64 // cores allowed by cpu.max, 0 when unlimited
+	mem, memMax, anon, file, kernel, swap   float64
+	kstack, slab, sock, anonThp, shmem      float64
+	dirty, writeback, pgfault, pgmajfault   float64
 	rbytes, wbytes, rios, wios              float64
 	pids                                    float64
+	pressure                                map[string]float64 // "cpu_some" -> avg10
 	ok                                      bool
 }
 
@@ -137,7 +163,22 @@ func readCgroup(p string) cgStats {
 	}
 	s.ok = true
 	s.cpuUser, s.cpuSys = cpu["user_usec"], cpu["system_usec"]
-	s.throttled, s.throttledUs = cpu["nr_throttled"], cpu["throttled_usec"]
+	s.throttled, s.throttledUs, s.periods = cpu["nr_throttled"], cpu["throttled_usec"], cpu["nr_periods"]
+	if f := strings.Fields(readString(filepath.Join(p, "cpu.max"))); len(f) == 2 && f[0] != "max" && pf(f[1]) > 0 {
+		s.cpuLimit = pf(f[0]) / pf(f[1])
+	}
+	if v, ok := readInt(filepath.Join(p, "memory.swap.current")); ok {
+		s.swap = float64(v)
+	}
+	s.pressure = map[string]float64{}
+	for _, res := range []string{"cpu", "memory", "io"} {
+		for _, l := range mustLines(filepath.Join(p, res+".pressure")) {
+			f := strings.Fields(l)
+			if len(f) >= 2 && strings.HasPrefix(f[1], "avg10=") {
+				s.pressure[res+"_"+f[0]] = pf(strings.TrimPrefix(f[1], "avg10="))
+			}
+		}
+	}
 	if v, ok := readInt(filepath.Join(p, "memory.current")); ok {
 		s.mem = float64(v)
 	}
@@ -146,6 +187,8 @@ func readCgroup(p string) cgStats {
 	}
 	ms := readKVFile(filepath.Join(p, "memory.stat"))
 	s.anon, s.file, s.kernel = ms["anon"], ms["file"], ms["kernel"]+ms["slab"]
+	s.kstack, s.slab, s.sock, s.anonThp, s.shmem = ms["kernel_stack"], ms["slab"], ms["sock"], ms["anon_thp"], ms["shmem"]
+	s.dirty, s.writeback, s.pgfault, s.pgmajfault = ms["file_dirty"], ms["file_writeback"], ms["pgfault"], ms["pgmajfault"]
 	for _, l := range mustLines(filepath.Join(p, "io.stat")) {
 		for _, kv := range strings.Fields(l)[1:] {
 			parts := strings.SplitN(kv, "=", 2)
@@ -206,7 +249,13 @@ func (c *Cgroups) Collect(b *Batch) error {
 			}
 		}
 		labels["container_name"] = name
-		c.emitContainer(b, sanitize(name), name, labels, st)
+		prefix := "cgroup"
+		if g.ctype == "kubernetes" {
+			prefix = "k8s.cgroup"
+			labels["k8s_pod_uid"] = g.pod
+			labels["k8s_qos_class"] = g.qos
+		}
+		c.emitContainer(b, prefix, sanitize(name), name, labels, st)
 	}
 	c.emitServices(b, svc)
 	if c.docker.available() {
@@ -236,29 +285,57 @@ func (c *Cgroups) chart(id string, mk func() *model.ChartDef) *model.ChartDef {
 	return cd
 }
 
-func (c *Cgroups) emitContainer(b *Batch, sid, name string, labels map[string]string, st cgStats) {
-	mk := func(metric, ctx, title, units, typ string, off int, d []model.DimDef) *model.ChartDef {
+func (c *Cgroups) emitContainer(b *Batch, prefix, sid, name string, labels map[string]string, st cgStats) {
+	mk := func(metric, title, units, typ string, off int, d []model.DimDef) *model.ChartDef {
 		return c.chart("cgroup_"+sid+"."+metric, func() *model.ChartDef {
-			return &model.ChartDef{Section: "Containers & VMs", Family: name, Context: ctx, Title: title, Units: units, Type: typ, Priority: 30000 + off, Labels: labels, Dims: d}
+			return &model.ChartDef{Section: "Containers & VMs", Family: name, Context: prefix + "." + metric, Title: title, Units: units, Type: typ, Priority: 30000 + off, Labels: labels, Dims: d}
 		})
 	}
-	b.Emit(mk("cpu", "cgroup.cpu", "CPU usage (100% = 1 core)", "percentage", "stacked", 0, dims(model.AlgIncremental, 1, 10000, "user", "system")),
+	b.Emit(mk("cpu", "CPU usage (100% = 1 core)", "percentage", "stacked", 0, dims(model.AlgIncremental, 1, 10000, "user", "system")),
 		map[string]float64{"user": st.cpuUser, "system": st.cpuSys})
-	b.Emit(mk("throttled", "cgroup.throttled", "CPU throttled periods", "periods/s", "line", 1, dims(model.AlgIncremental, 1, 1, "throttled")),
-		map[string]float64{"throttled": st.throttled})
-	b.Emit(mk("mem_usage", "cgroup.mem_usage", "Memory used", "MiB", "stacked", 2, dims(model.AlgAbsolute, 1, 1<<20, "anon", "file", "kernel")),
-		map[string]float64{"anon": st.anon, "file": st.file, "kernel": st.kernel})
+	if st.cpuLimit > 0 {
+		cd := mk("cpu_limit", "CPU usage within the limits", "percentage", "line", 1, dims(model.AlgIncremental, 1, 10000*st.cpuLimit, "used"))
+		if cd.Dims[0].Divisor != 10000*st.cpuLimit { // the limit changed
+			cd.Dims = dims(model.AlgIncremental, 1, 10000*st.cpuLimit, "used")
+		}
+		cc := b.Emit(cd, map[string]float64{"used": st.cpuUser + st.cpuSys})
+		cc.SetVar("cpu_limit", st.cpuLimit*100)
+	}
+	b.Emit(mk("throttled", "CPU throttled runnable periods", "percentage", "line", 2, dims(model.AlgPctOfIncRow, 1, 1, "throttled", "unthrottled")),
+		map[string]float64{"throttled": st.throttled, "unthrottled": st.periods - st.throttled})
+	b.Emit(mk("throttled_duration", "CPU throttled time duration", "ms", "line", 3, dims(model.AlgIncremental, 1, 1000, "duration")),
+		map[string]float64{"duration": st.throttledUs})
+	b.Emit(mk("mem", "Memory usage", "MiB", "stacked", 4, dims(model.AlgAbsolute, 1, 1<<20, "anon", "kernel_stack", "slab", "sock", "anon_thp", "file")),
+		map[string]float64{"anon": st.anon, "kernel_stack": st.kstack, "slab": st.slab, "sock": st.sock, "anon_thp": st.anonThp, "file": st.file})
+	uc := b.Emit(mk("mem_usage", "Used memory", "MiB", "stacked", 5, dims(model.AlgAbsolute, 1, 1<<20, "ram", "swap")),
+		map[string]float64{"ram": st.mem, "swap": st.swap})
 	if st.memMax > 0 {
-		b.Emit(mk("mem_utilization", "cgroup.mem_utilization", "Memory utilization of limit", "percentage", "area", 3, dims(model.AlgAbsolute, 1, 1, "utilization")),
+		uc.SetVar("memory_limit", st.memMax/(1<<20))
+		b.Emit(mk("mem_usage_limit", "Used RAM within the limits", "MiB", "stacked", 6, dims(model.AlgAbsolute, 1, 1<<20, "available", "used")),
+			map[string]float64{"available": max(st.memMax-st.mem, 0), "used": st.mem})
+		b.Emit(mk("mem_utilization", "Memory utilization", "percentage", "area", 7, dims(model.AlgAbsolute, 1, 1, "utilization")),
 			map[string]float64{"utilization": st.mem * 100 / st.memMax})
 	}
+	b.Emit(mk("writeback", "Writeback memory", "MiB", "area", 8, dims(model.AlgAbsolute, 1, 1<<20, "dirty", "writeback")),
+		map[string]float64{"dirty": st.dirty, "writeback": st.writeback})
+	pg := dims(model.AlgIncremental, 1, 1, "pgfault", "swap")
+	pg[1].Name = "major"
+	b.Emit(mk("pgfaults", "Memory page faults", "faults/s", "line", 9, pg), map[string]float64{"pgfault": st.pgfault - st.pgmajfault, "swap": st.pgmajfault})
 	rw := dims(model.AlgIncremental, 1, 1024, "read", "write")
 	rw[1].Multiplier = -1
-	b.Emit(mk("io", "cgroup.io", "I/O bandwidth (all disks)", "KiB/s", "area", 4, rw), map[string]float64{"read": st.rbytes, "write": st.wbytes})
+	b.Emit(mk("io", "I/O bandwidth (all disks)", "KiB/s", "area", 10, rw), map[string]float64{"read": st.rbytes, "write": st.wbytes})
 	ops := dims(model.AlgIncremental, 1, 1, "read", "write")
 	ops[1].Multiplier = -1
-	b.Emit(mk("serviced_ops", "cgroup.serviced_ops", "Serviced I/O operations (all disks)", "operations/s", "line", 5, ops), map[string]float64{"read": st.rios, "write": st.wios})
-	b.Emit(mk("pids_current", "cgroup.pids_current", "Number of processes", "pids", "line", 6, dims(model.AlgAbsolute, 1, 1, "pids")), map[string]float64{"pids": st.pids})
+	b.Emit(mk("serviced_ops", "Serviced I/O operations (all disks)", "operations/s", "line", 11, ops), map[string]float64{"read": st.rios, "write": st.wios})
+	b.Emit(mk("pids_current", "Number of processes", "pids", "line", 12, dims(model.AlgAbsolute, 1, 1, "pids")), map[string]float64{"pids": st.pids})
+	for i, k := range []string{"cpu_some", "cpu_full", "memory_some", "memory_full", "io_some", "io_full"} {
+		v, ok := st.pressure[k]
+		if !ok {
+			continue
+		}
+		b.Emit(mk(k+"_pressure", strings.ToUpper(k[:1])+strings.ReplaceAll(k[1:], "_", " ")+" pressure (10 seconds)", "percentage", "line", 13+i, dims(model.AlgAbsolute, 1, 1, "some10")),
+			map[string]float64{"some10": v})
+	}
 }
 
 func (c *Cgroups) emitServices(b *Batch, svc map[string]cgStats) {

@@ -192,7 +192,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
-	return securityHeaders(m)
+	return countRequests(securityHeaders(m))
 }
 
 func securityHeaders(h http.Handler) http.Handler {
@@ -999,12 +999,16 @@ func (s *Server) pluginConfigCommand(w http.ResponseWriter, r *http.Request, id 
 		}
 		payload = b
 	}
-	res, err := s.Plugins.ConfigCommand(cfgID, cmd, payload, "role=admin,user="+id.User)
+	var extra []string
+	if name := r.URL.Query().Get("name"); name != "" {
+		extra = append(extra, name)
+	}
+	res, err := s.Plugins.ConfigCommand(cfgID, cmd, payload, "role=admin,user="+id.User, extra...)
 	if err != nil {
 		return nil, bad("%s", err.Error())
 	}
-	if cmd != "get" && cmd != "schema" && cmd != "userconfig" {
-		s.audit(r, id, "plugin.config."+cmd, cfgID, "")
+	if cmd != "get" && cmd != "schema" && cmd != "userconfig" && cmd != "test" {
+		s.audit(r, id, "plugin.config."+cmd, cfgID, r.URL.Query().Get("name"))
 	}
 	out := map[string]any{"status": res.Code, "content_type": res.ContentType}
 	if json.Valid(res.Body) {
@@ -1075,8 +1079,12 @@ func functionCatalog(pm *plugind.Manager, host string, virtual bool) []functions
 		if strings.Contains(f.Tags, "top") {
 			refresh = 10
 		}
+		tags := f.Tags
+		if functions.IsLogsFunction(f.Name, tags) && !strings.Contains(tags, "logs") {
+			tags = strings.TrimPrefix(tags+",logs", ",")
+		}
 		out = append(out, functions.Info{Name: name, Title: functionTitle(f.Name), Description: f.Help, Source: f.Plugin + ".plugin",
-			Tags: f.Tags, MinRole: roleName(f.MinLevel), Refresh: refresh})
+			Tags: tags, MinRole: roleName(f.MinLevel), Refresh: refresh})
 	}
 	return out
 }
@@ -1118,6 +1126,18 @@ func runPluginFunction(pm *plugind.Manager, host string, virtual bool, name stri
 	if user != "" {
 		who += ",user=" + user
 	}
+	tags := ""
+	for _, f := range pm.FunctionsOn(host) {
+		if f.Name == fname {
+			tags = f.Tags
+		}
+	}
+	isLogs := functions.IsLogsFunction(fname, tags)
+	if src, ok := args["source"]; ok && isLogs {
+		// Netdata's log explorers name their sources parameter __logs_sources
+		delete(args, "source")
+		args["__logs_sources"] = src
+	}
 	res, err := pm.CallFunction(host, fname, args, level, who)
 	if err != nil {
 		if errors.Is(err, plugind.ErrNoFunction) {
@@ -1149,7 +1169,12 @@ func runPluginFunction(pm *plugind.Manager, host string, virtual bool, name stri
 			t.Selectors[i].Selected = v
 		}
 	}
-	t.Title = functionTitle(fname)
+	if t.Logs == nil || !isLogs {
+		t.Title = functionTitle(fname)
+	}
+	if t.Logs != nil && t.Logs.Source == "" {
+		t.Logs.Source = args["__logs_sources"]
+	}
 	t.Source = "plugin"
 	t.Updated = time.Now().Unix()
 	return t, nil

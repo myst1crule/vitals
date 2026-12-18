@@ -250,3 +250,9 @@ func sanitize(s string) string {
 	}
 	return b.String()
 }
+
+// CollectOnce runs one collection of c for host h at time t (for tests and
+// tools; the Runner schedules collectors in normal operation).
+func CollectOnce(c Collector, h *engine.Host, t int64) error {
+	return c.Collect(&Batch{T: t, host: h, plugin: c.Name()})
+}

@@ -17,6 +17,7 @@ type Proc struct {
 	charts   map[string]*model.ChartDef
 	diskPrev map[string][]float64
 	cores    int
+	k        *kstate
 }
 
 func NewProc() *Proc {
@@ -65,6 +66,8 @@ func (p *Proc) Collect(b *Batch) error {
 	p.softnet(b)
 	p.cpufreq(b)
 	p.zfs(b)
+	p.kernel(b)
+	p.timex(b)
 	return nil
 }
 
@@ -216,6 +219,21 @@ func (p *Proc) meminfo(b *Batch) {
 	b.Emit(p.chart("mem.slab", func() *model.ChartDef {
 		return def("Memory", "kernel", "mem.slab", "Reclaimable kernel memory", "MiB", "stacked", 2050, dims(model.AlgAbsolute, 1, mib, "reclaimable", "unreclaimable"))
 	}), map[string]float64{"reclaimable": m["SReclaimable"], "unreclaimable": m["SUnreclaim"]})
+	if v, ok := m["HardwareCorrupted"]; ok {
+		b.Emit(p.chart("mem.hwcorrupt", func() *model.ChartDef {
+			return def("Memory", "ecc", "mem.hwcorrupt", "Corrupted memory detected by ECC", "MiB", "line", 2090, dims(model.AlgAbsolute, 1, mib, "HardwareCorrupted"))
+		}), map[string]float64{"HardwareCorrupted": v})
+	}
+	if _, ok := m["AnonHugePages"]; ok {
+		b.Emit(p.chart("mem.thp", func() *model.ChartDef {
+			return def("Memory", "hugepages", "mem.thp", "Transparent HugePages memory", "MiB", "stacked", 2061, dims(model.AlgAbsolute, 1, mib, "anonymous", "shmem"))
+		}), map[string]float64{"anonymous": m["AnonHugePages"], "shmem": m["ShmemHugePages"]})
+	}
+	if _, ok := m["DirectMap4k"]; ok {
+		b.Emit(p.chart("mem.directmaps", func() *model.ChartDef {
+			return def("Memory", "overview", "mem.directmaps", "Direct memory mappings", "MiB", "stacked", 2080, dims(model.AlgAbsolute, 1, mib, "4k", "2m", "4m", "1g"))
+		}), map[string]float64{"4k": m["DirectMap4k"], "2m": m["DirectMap2M"], "4m": m["DirectMap4M"], "1g": m["DirectMap1G"]})
+	}
 	if m["HugePages_Total"] > 0 {
 		b.Emit(p.chart("mem.hugepages", func() *model.ChartDef {
 			return def("Memory", "hugepages", "mem.hugepages", "Dedicated HugePages memory", "MiB", "stacked", 2060, dims(model.AlgAbsolute, 1, 1, "free", "used", "surplus", "reserved"))
@@ -379,17 +397,42 @@ func (p *Proc) diskstats(b *Batch) {
 		b.Emit(mk("disk_util", "disk.util", "Disk utilization time", "% of time working", "area", 3002, dims(model.AlgIncremental, 1, 10, "utilization")), map[string]float64{"utilization": ioms})
 		b.Emit(mk("disk_backlog", "disk.backlog", "Disk backlog", "milliseconds", "area", 3003, dims(model.AlgIncremental, 1, 1, "backlog")), map[string]float64{"backlog": wtd})
 		b.Emit(mk("disk_qops", "disk.qops", "Disk current I/O operations", "operations", "line", 3004, dims(model.AlgAbsolute, 1, 1, "operations")), map[string]float64{"operations": inprog})
-		// average completion time per op
-		cur := []float64{reads, writes, rms, wms}
-		if prev, ok := p.diskPrev[dev]; ok {
+		b.Emit(mk("disk_busy", "disk.busy", "Disk busy time", "milliseconds", "area", 3006, dims(model.AlgIncremental, 1, 1, "busy")), map[string]float64{"busy": ioms})
+		b.Emit(mk("disk_mops", "disk.mops", "Disk merged operations", "merged operations/s", "line", 3007, rw(model.AlgIncremental, 1, 1)), map[string]float64{"reads": pf(f[4]), "writes": pf(f[8])})
+		b.Emit(mk("disk_iotime", "disk.iotime", "Disk total I/O time", "milliseconds/s", "line", 3008, rw(model.AlgIncremental, 1, 1)), map[string]float64{"reads": rms, "writes": wms})
+		var discards, dsect, flushes float64
+		if len(f) >= 18 { // kernel 4.18+: discards
+			discards, dsect = pf(f[14]), pf(f[16])
+			b.Emit(mk("disk_ext", "disk.ext_io", "Amount of discarded data", "KiB/s", "area", 3010, dims(model.AlgIncremental, 512, 1024, "discards")), map[string]float64{"discards": dsect})
+		}
+		if len(f) >= 20 { // kernel 5.5+: flushes
+			flushes = pf(f[18])
+		}
+		if len(f) >= 18 {
+			b.Emit(mk("disk_ext_ops", "disk.ext_ops", "Disk completed extended I/O operations", "operations/s", "line", 3011, dims(model.AlgIncremental, 1, 1, "discards", "flushes")),
+				map[string]float64{"discards": discards, "flushes": flushes})
+		}
+		// per-operation averages need the previous sample
+		cur := []float64{reads, writes, rms, wms, rsect, wsect, ioms}
+		if prev, ok := p.diskPrev[dev]; ok && len(prev) == len(cur) {
 			aw := map[string]float64{"reads": 0, "writes": 0}
-			if dr := cur[0] - prev[0]; dr > 0 {
+			sz := map[string]float64{"reads": 0, "writes": 0}
+			dr, dw := cur[0]-prev[0], cur[1]-prev[1]
+			if dr > 0 {
 				aw["reads"] = (cur[2] - prev[2]) / dr
+				sz["reads"] = (cur[4] - prev[4]) * 512 / 1024 / dr
 			}
-			if dw := cur[1] - prev[1]; dw > 0 {
+			if dw > 0 {
 				aw["writes"] = -(cur[3] - prev[3]) / dw
+				sz["writes"] = -(cur[5] - prev[5]) * 512 / 1024 / dw
+			}
+			svc := 0.0
+			if dr+dw > 0 {
+				svc = (cur[6] - prev[6]) / (dr + dw)
 			}
 			b.Emit(mk("disk_await", "disk.await", "Average completed I/O operation time", "milliseconds/operation", "line", 3005, dims(model.AlgAbsolute, 1, 1, "reads", "writes")), aw)
+			b.Emit(mk("disk_avgsz", "disk.avgsz", "Average completed I/O operation bandwidth", "KiB/operation", "area", 3009, dims(model.AlgAbsolute, 1, 1, "reads", "writes")), sz)
+			b.Emit(mk("disk_svctm", "disk.svctm", "Average service time", "milliseconds/operation", "line", 3012, dims(model.AlgAbsolute, 1, 1, "svctm")), map[string]float64{"svctm": svc})
 		}
 		p.diskPrev[dev] = cur
 	}
@@ -490,8 +533,8 @@ func (p *Proc) netdev(b *Batch) {
 		if len(f) < 16 {
 			continue
 		}
-		rb, rp, rerr, rdrop, rmc := pf(f[0]), pf(f[1]), pf(f[2]), pf(f[3]), pf(f[7])
-		tb, tp, terr, tdrop := pf(f[8]), pf(f[9]), pf(f[10]), pf(f[11])
+		rb, rp, rerr, rdrop, rfifo, rframe, rcomp, rmc := pf(f[0]), pf(f[1]), pf(f[2]), pf(f[3]), pf(f[4]), pf(f[5]), pf(f[6]), pf(f[7])
+		tb, tp, terr, tdrop, tfifo, tcoll, tcarrier, tcomp := pf(f[8]), pf(f[9]), pf(f[10]), pf(f[11]), pf(f[12]), pf(f[13]), pf(f[14]), pf(f[15])
 		sid := sanitize(iface)
 		virtual := !exists(sysPath("class/net", iface, "device"))
 		labels := map[string]string{"device": iface, "interface_type": map[bool]string{true: "virtual", false: "real"}[virtual]}
@@ -522,6 +565,25 @@ func (p *Proc) netdev(b *Batch) {
 		b.Emit(mk("net_packets", "net.packets", "Packets", "packets/s", "line", 1, append(rs([]string{"received", "sent"}, 1, 1), model.DimDef{ID: "multicast", Algorithm: model.AlgIncremental})), map[string]float64{"received": rp, "sent": tp, "multicast": rmc})
 		b.Emit(mk("net_errors", "net.errors", "Interface errors", "errors/s", "line", 2, rs([]string{"inbound", "outbound"}, 1, 1)), map[string]float64{"inbound": rerr, "outbound": terr})
 		b.Emit(mk("net_drops", "net.drops", "Interface drops", "drops/s", "line", 3, rs([]string{"inbound", "outbound"}, 1, 1)), map[string]float64{"inbound": rdrop, "outbound": tdrop})
+		b.Emit(mk("net_fifo", "net.fifo", "Interface FIFO buffer errors", "errors", "line", 6, rs([]string{"receive", "transmit"}, 1, 1)), map[string]float64{"receive": rfifo, "transmit": tfifo})
+		b.Emit(mk("net_events", "net.events", "Network interface events", "events/s", "line", 7, dims(model.AlgIncremental, 1, 1, "frames", "collisions", "carrier")),
+			map[string]float64{"frames": rframe, "collisions": tcoll, "carrier": tcarrier})
+		if rcomp > 0 || tcomp > 0 {
+			b.Emit(mk("net_compressed", "net.compressed", "Compressed packets", "packets/s", "line", 8, rs([]string{"received", "sent"}, 1, 1)), map[string]float64{"received": rcomp, "sent": tcomp})
+		}
+		if mtu, ok := readInt(sysPath("class/net", iface, "mtu")); ok {
+			b.Emit(mk("net_mtu", "net.mtu", "Interface MTU", "octets", "line", 9, dims(model.AlgAbsolute, 1, 1, "mtu")), map[string]float64{"mtu": float64(mtu)})
+		}
+		if !virtual {
+			if dup := readString(sysPath("class/net", iface, "duplex")); dup != "" {
+				b.Emit(mk("net_duplex", "net.duplex", "Interface duplex state", "state", "line", 10, dims(model.AlgAbsolute, 1, 1, "full", "half", "unknown")),
+					map[string]float64{"full": b2f(dup == "full"), "half": b2f(dup == "half"), "unknown": b2f(dup != "full" && dup != "half")})
+			}
+			if car, ok := readInt(sysPath("class/net", iface, "carrier")); ok {
+				b.Emit(mk("net_carrier", "net.carrier", "Interface physical link state", "state", "line", 11, dims(model.AlgAbsolute, 1, 1, "up", "down")),
+					map[string]float64{"up": b2f(car == 1), "down": b2f(car != 1)})
+			}
+		}
 		if !virtual {
 			if sp, ok := readInt(sysPath("class/net", iface, "speed")); ok && sp > 0 {
 				b.Emit(mk("net_speed", "net.speed", "Interface speed", "kilobits/s", "line", 4, dims(model.AlgAbsolute, 1, 1, "speed")), map[string]float64{"speed": float64(sp) * 1000})
@@ -558,64 +620,137 @@ func parseSNMPTable(path string) map[string]map[string]float64 {
 	return out
 }
 
+// snmpChart describes one chart built from /proc/net/{snmp,netstat} counters.
+// Dimension ids are the kernel's counter names (Netdata's alerts look them
+// up by those); names are the friendlier labels shown on the dashboard.
+type snmpChart struct {
+	table, ctx, family, title, units string
+	prio                             int
+	alg                              string
+	keys, names                      []string
+	negate                           []bool
+}
+
+// Linux TCP charts are protocol-wide in Netdata (ip.*), not IPv4-only.
+var snmpCharts = []snmpChart{
+	{"Tcp", "ip.tcppackets", "tcp", "TCP packets", "packets/s", 5600, model.AlgIncremental, []string{"InSegs", "OutSegs"}, []string{"received", "sent"}, []bool{false, true}},
+	{"TcpExt", "ip.tcp_accept_queue", "tcp", "TCP accept queue issues", "packets/s", 5604, model.AlgIncremental, []string{"ListenOverflows", "ListenDrops"}, []string{"overflows", "drops"}, nil},
+	{"TcpExt", "ip.tcp_syn_queue", "tcp", "TCP SYN queue issues", "packets/s", 5605, model.AlgIncremental, []string{"TCPReqQFullDrop", "TCPReqQFullDoCookies"}, []string{"drops", "cookies"}, nil},
+	{"Tcp", "ip.tcpopens", "tcp", "TCP opens", "connections/s", 5602, model.AlgIncremental, []string{"ActiveOpens", "PassiveOpens"}, []string{"active", "passive"}, nil},
+	{"Tcp", "ip.tcperrors", "tcp", "TCP errors", "packets/s", 5603, model.AlgIncremental, []string{"InErrs", "InCsumErrors", "RetransSegs"}, nil, nil},
+	{"TcpExt", "ip.tcpconnaborts", "tcp", "TCP connection aborts", "connections/s", 5607, model.AlgIncremental,
+		[]string{"TCPAbortOnData", "TCPAbortOnClose", "TCPAbortOnMemory", "TCPAbortOnTimeout", "TCPAbortOnLinger", "TCPAbortFailed"},
+		[]string{"baddata", "userclosed", "nomemory", "timeout", "linger", "failed"}, nil},
+	{"TcpExt", "ip.tcpreorders", "tcp", "TCP reordered packets by detection method", "packets/s", 5608, model.AlgIncremental,
+		[]string{"TCPTSReorder", "TCPSACKReorder", "TCPFACKReorder", "TCPRenoReorder"}, []string{"timestamp", "sack", "fack", "reno"}, nil},
+	{"TcpExt", "ip.tcpofo", "tcp", "TCP out-of-order queue", "packets/s", 5609, model.AlgIncremental,
+		[]string{"TCPOFOQueue", "TCPOFODrop", "TCPOFOMerge", "OfoPruned"}, []string{"inqueue", "dropped", "merged", "pruned"}, []bool{false, true, false, true}},
+	{"TcpExt", "ip.tcpsyncookies", "tcp", "TCP SYN cookies", "packets/s", 5610, model.AlgIncremental,
+		[]string{"SyncookiesRecv", "SyncookiesSent", "SyncookiesFailed"}, []string{"received", "sent", "failed"}, []bool{false, true, false}},
+	{"TcpExt", "ip.tcpmemorypressures", "tcp", "TCP memory pressures", "events/s", 5611, model.AlgIncremental, []string{"TCPMemoryPressures"}, []string{"pressures"}, nil},
+	{"IpExt", "ip.inerrors", "ip", "IP input errors", "packets/s", 5450, model.AlgIncremental,
+		[]string{"InNoRoutes", "InTruncatedPkts", "InCsumErrors"}, []string{"noroutes", "truncated", "checksum"}, nil},
+	{"IpExt", "ip.mcast", "ip", "IP multicast traffic", "kilobits/s", 5451, model.AlgIncremental, []string{"InMcastOctets", "OutMcastOctets"}, []string{"received", "sent"}, []bool{false, true}},
+	{"IpExt", "ip.bcast", "ip", "IP broadcast traffic", "kilobits/s", 5452, model.AlgIncremental, []string{"InBcastOctets", "OutBcastOctets"}, []string{"received", "sent"}, []bool{false, true}},
+	{"IpExt", "ip.ecnpkts", "ip", "IP ECN statistics", "packets/s", 5453, model.AlgIncremental,
+		[]string{"InCEPkts", "InNoECTPkts", "InECT0Pkts", "InECT1Pkts"}, []string{"CEP", "NoECTP", "ECTP0", "ECTP1"}, nil},
+	{"Ip", "ipv4.errors", "ipv4", "IPv4 errors", "packets/s", 5501, model.AlgIncremental,
+		[]string{"InDiscards", "OutDiscards", "InHdrErrors", "OutNoRoutes", "InAddrErrors", "InUnknownProtos"}, nil, []bool{false, true, false, true, false, false}},
+	{"Ip", "ipv4.fragsin", "ipv4", "IPv4 reassembly", "packets/s", 5502, model.AlgIncremental, []string{"ReasmOKs", "ReasmFails", "ReasmReqds"}, []string{"ok", "failed", "all"}, nil},
+	{"Ip", "ipv4.fragsout", "ipv4", "IPv4 fragmentation", "packets/s", 5503, model.AlgIncremental, []string{"FragOKs", "FragFails", "FragCreates"}, []string{"ok", "failed", "created"}, nil},
+	{"Udp", "ipv4.udppackets", "udp", "UDP packets", "packets/s", 5700, model.AlgIncremental, []string{"InDatagrams", "OutDatagrams"}, []string{"received", "sent"}, []bool{false, true}},
+	{"Udp", "ipv4.udperrors", "udp", "UDP errors", "events/s", 5701, model.AlgIncremental, []string{"RcvbufErrors", "SndbufErrors", "InErrors", "NoPorts", "InCsumErrors", "IgnoredMulti"}, nil, nil},
+	{"Icmp", "ipv4.icmp", "icmp", "IPv4 ICMP packets", "packets/s", 5750, model.AlgIncremental, []string{"InMsgs", "OutMsgs"}, []string{"received", "sent"}, []bool{false, true}},
+	{"Icmp", "ipv4.icmp_errors", "icmp", "IPv4 ICMP errors", "packets/s", 5751, model.AlgIncremental, []string{"InErrors", "OutErrors", "InCsumErrors"}, nil, nil},
+}
+
 func (p *Proc) snmp(b *Batch) {
-	s := parseSNMPTable(procPath("net/snmp"))
-	n := parseSNMPTable(procPath("net/netstat"))
+	tables := parseSNMPTable(procPath("net/snmp"))
+	for k, v := range parseSNMPTable(procPath("net/netstat")) {
+		tables[k] = v
+	}
 	rs := func(ids []string, mul, div float64) []model.DimDef {
 		d := dims(model.AlgIncremental, mul, div, ids...)
 		d[1].Multiplier = -mul
 		return d
 	}
-	if ip := n["IpExt"]; ip != nil {
+	if ip := tables["IpExt"]; ip != nil {
 		b.Emit(p.chart("system.net", func() *model.ChartDef {
 			return def("System Overview", "network", "system.net", "Physical network interfaces aggregated bandwidth", "kilobits/s", "area", 300, rs([]string{"received", "sent"}, 8, 1000))
 		}), map[string]float64{"received": ip["InOctets"], "sent": ip["OutOctets"]})
 	}
-	if ip := s["Ip"]; ip != nil {
+	if ip := tables["Ip"]; ip != nil {
 		b.Emit(p.chart("ipv4.packets", func() *model.ChartDef {
 			return def("Networking", "ipv4", "ipv4.packets", "IPv4 packets", "packets/s", "line", 5500, append(rs([]string{"received", "sent"}, 1, 1),
 				model.DimDef{ID: "forwarded", Algorithm: model.AlgIncremental}, model.DimDef{ID: "delivered", Algorithm: model.AlgIncremental}))
 		}), map[string]float64{"received": ip["InReceives"], "sent": ip["OutRequests"], "forwarded": ip["ForwDatagrams"], "delivered": ip["InDelivers"]})
 	}
-	if t := s["Tcp"]; t != nil {
-		b.Emit(p.chart("ipv4.tcpsock", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcpsock", "TCP connections", "active connections", "line", 5600, dims(model.AlgAbsolute, 1, 1, "connections"))
+	if t := tables["Tcp"]; t != nil {
+		c := b.Emit(p.chart("ip.tcpsock", func() *model.ChartDef {
+			return def("Networking", "tcp", "ip.tcpsock", "TCP connections", "active connections", "line", 5601, dims(model.AlgAbsolute, 1, 1, "connections"))
 		}), map[string]float64{"connections": t["CurrEstab"]})
-		b.Emit(p.chart("ipv4.tcpopens", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcpopens", "TCP opens", "connections/s", "line", 5601, dims(model.AlgIncremental, 1, 1, "active", "passive"))
-		}), map[string]float64{"active": t["ActiveOpens"], "passive": t["PassiveOpens"]})
-		b.Emit(p.chart("ipv4.tcperrors", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcperrors", "TCP errors", "packets/s", "line", 5602, dims(model.AlgIncremental, 1, 1, "InErrs", "InCsumErrors", "RetransSegs"))
-		}), map[string]float64{"InErrs": t["InErrs"], "InCsumErrors": t["InCsumErrors"], "RetransSegs": t["RetransSegs"]})
-		b.Emit(p.chart("ipv4.tcphandshake", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcphandshake", "TCP handshake issues", "events/s", "line", 5603, dims(model.AlgIncremental, 1, 1, "EstabResets", "OutRsts", "AttemptFails"))
-		}), map[string]float64{"EstabResets": t["EstabResets"], "OutRsts": t["OutRsts"], "AttemptFails": t["AttemptFails"]})
+		// MaxConn is -1 when the kernel imposes no limit; Netdata's alert then reads 0
+		c.SetVar("tcp_max_connections", max(t["MaxConn"], 0))
+		hs := map[string]float64{"EstabResets": t["EstabResets"], "OutRsts": t["OutRsts"], "AttemptFails": t["AttemptFails"]}
+		if te := tables["TcpExt"]; te != nil {
+			hs["SynRetrans"] = te["TCPSynRetrans"]
+		}
+		b.Emit(p.chart("ip.tcphandshake", func() *model.ChartDef {
+			return def("Networking", "tcp", "ip.tcphandshake", "TCP handshake issues", "events/s", "line", 5606, dims(model.AlgIncremental, 1, 1, "EstabResets", "OutRsts", "AttemptFails", "SynRetrans"))
+		}), hs)
 	}
-	if te := n["TcpExt"]; te != nil {
-		b.Emit(p.chart("ipv4.tcplistenissues", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcplistenissues", "TCP listen queue issues", "packets/s", "line", 5604, dims(model.AlgIncremental, 1, 1, "overflows", "drops"))
-		}), map[string]float64{"overflows": te["ListenOverflows"], "drops": te["ListenDrops"]})
-		b.Emit(p.chart("ipv4.tcpconnaborts", func() *model.ChartDef {
-			return def("Networking", "tcp", "ipv4.tcpconnaborts", "TCP connection aborts", "connections/s", "line", 5605, dims(model.AlgIncremental, 1, 1, "baddata", "userclosed", "nomemory", "timeout", "linger"))
-		}), map[string]float64{"baddata": te["TCPAbortOnData"], "userclosed": te["TCPAbortOnClose"], "nomemory": te["TCPAbortOnMemory"], "timeout": te["TCPAbortOnTimeout"], "linger": te["TCPAbortOnLinger"]})
-	}
-	if u := s["Udp"]; u != nil {
-		b.Emit(p.chart("ipv4.udppackets", func() *model.ChartDef {
-			return def("Networking", "udp", "ipv4.udppackets", "UDP packets", "packets/s", "line", 5700, rs([]string{"received", "sent"}, 1, 1))
-		}), map[string]float64{"received": u["InDatagrams"], "sent": u["OutDatagrams"]})
-		b.Emit(p.chart("ipv4.udperrors", func() *model.ChartDef {
-			return def("Networking", "udp", "ipv4.udperrors", "UDP errors", "events/s", "line", 5701, dims(model.AlgIncremental, 1, 1, "RcvbufErrors", "SndbufErrors", "InErrors", "NoPorts", "InCsumErrors"))
-		}), map[string]float64{"RcvbufErrors": u["RcvbufErrors"], "SndbufErrors": u["SndbufErrors"], "InErrors": u["InErrors"], "NoPorts": u["NoPorts"], "InCsumErrors": u["InCsumErrors"]})
-	}
-	if ic := s["Icmp"]; ic != nil {
-		b.Emit(p.chart("ipv4.icmp", func() *model.ChartDef {
-			return def("Networking", "icmp", "ipv4.icmp", "IPv4 ICMP packets", "packets/s", "line", 5750, rs([]string{"received", "sent"}, 1, 1))
-		}), map[string]float64{"received": ic["InMsgs"], "sent": ic["OutMsgs"]})
+	for _, sc := range snmpCharts {
+		t := tables[sc.table]
+		if t == nil {
+			continue
+		}
+		if _, ok := t[sc.keys[0]]; !ok {
+			continue // counter not provided by this kernel
+		}
+		c := p.chart(sc.ctx, func() *model.ChartDef {
+			mul, div := 1.0, 1.0
+			if sc.units == "kilobits/s" {
+				mul, div = 8, 1000
+			}
+			d := dims(sc.alg, mul, div, sc.keys...)
+			for i := range d {
+				if i < len(sc.names) {
+					d[i].Name = sc.names[i]
+				}
+				if i < len(sc.negate) && sc.negate[i] {
+					d[i].Multiplier = -mul
+				}
+			}
+			typ := "line"
+			if sc.units == "kilobits/s" {
+				typ = "area"
+			}
+			return def("Networking", sc.family, sc.ctx, sc.title, sc.units, typ, sc.prio, d)
+		})
+		vals := make(map[string]float64, len(sc.keys))
+		for _, k := range sc.keys {
+			vals[k] = t[k]
+		}
+		b.Emit(c, vals)
 	}
 	if l6 := parseKV(procPath("net/snmp6")); len(l6) > 0 {
 		b.Emit(p.chart("ipv6.packets", func() *model.ChartDef {
-			return def("Networking", "ipv6", "ipv6.packets", "IPv6 packets", "packets/s", "line", 5900, rs([]string{"received", "sent"}, 1, 1))
-		}), map[string]float64{"received": l6["Ip6InReceives"], "sent": l6["Ip6OutRequests"]})
+			return def("Networking", "ipv6", "ipv6.packets", "IPv6 packets", "packets/s", "line", 5900, append(rs([]string{"received", "sent"}, 1, 1),
+				model.DimDef{ID: "forwarded", Algorithm: model.AlgIncremental}, model.DimDef{ID: "delivers", Algorithm: model.AlgIncremental}))
+		}), map[string]float64{"received": l6["Ip6InReceives"], "sent": l6["Ip6OutRequests"], "forwarded": l6["Ip6OutForwDatagrams"], "delivers": l6["Ip6InDelivers"]})
+		b.Emit(p.chart("ipv6.errors", func() *model.ChartDef {
+			return def("Networking", "ipv6", "ipv6.errors", "IPv6 errors", "packets/s", "line", 5901, dims(model.AlgIncremental, 1, 1, "InDiscards", "OutDiscards", "InHdrErrors", "InAddrErrors", "InUnknownProtos", "InTooBigErrors", "InTruncatedPkts", "InNoRoutes", "OutNoRoutes"))
+		}), map[string]float64{"InDiscards": l6["Ip6InDiscards"], "OutDiscards": l6["Ip6OutDiscards"], "InHdrErrors": l6["Ip6InHdrErrors"], "InAddrErrors": l6["Ip6InAddrErrors"],
+			"InUnknownProtos": l6["Ip6InUnknownProtos"], "InTooBigErrors": l6["Ip6InTooBigErrors"], "InTruncatedPkts": l6["Ip6InTruncatedPkts"], "InNoRoutes": l6["Ip6InNoRoutes"], "OutNoRoutes": l6["Ip6OutNoRoutes"]})
+		b.Emit(p.chart("ipv6.udppackets", func() *model.ChartDef {
+			return def("Networking", "udp6", "ipv6.udppackets", "IPv6 UDP packets", "packets/s", "line", 5910, rs([]string{"received", "sent"}, 1, 1))
+		}), map[string]float64{"received": l6["Udp6InDatagrams"], "sent": l6["Udp6OutDatagrams"]})
+		b.Emit(p.chart("ipv6.udperrors", func() *model.ChartDef {
+			return def("Networking", "udp6", "ipv6.udperrors", "IPv6 UDP errors", "events/s", "line", 5911, dims(model.AlgIncremental, 1, 1, "RcvbufErrors", "SndbufErrors", "InErrors", "NoPorts", "InCsumErrors", "IgnoredMulti"))
+		}), map[string]float64{"RcvbufErrors": l6["Udp6RcvbufErrors"], "SndbufErrors": l6["Udp6SndbufErrors"], "InErrors": l6["Udp6InErrors"], "NoPorts": l6["Udp6NoPorts"], "InCsumErrors": l6["Udp6InCsumErrors"], "IgnoredMulti": l6["Udp6IgnoredMulti"]})
+		b.Emit(p.chart("ipv6.icmp", func() *model.ChartDef {
+			return def("Networking", "icmp6", "ipv6.icmp", "IPv6 ICMP messages", "messages/s", "line", 5920, rs([]string{"received", "sent"}, 1, 1))
+		}), map[string]float64{"received": l6["Icmp6InMsgs"], "sent": l6["Icmp6OutMsgs"]})
 	}
 }
 
@@ -645,13 +780,60 @@ func (p *Proc) sockstat(b *Batch) {
 			if v, ok := readInt(procPath("sys/net/ipv4/tcp_max_orphans")); ok {
 				c.SetVar("tcp_max_orphans", float64(v))
 			}
+			if _, ok := kv["mem"]; ok {
+				c := b.Emit(p.chart("ipv4.sockstat_tcp_mem", func() *model.ChartDef {
+					return def("Networking", "tcp", "ipv4.sockstat_tcp_mem", "TCP sockets memory", "KiB", "area", 5612, dims(model.AlgAbsolute, 1, 1, "mem"))
+				}), map[string]float64{"mem": kv["mem"] * p.pageKiB()})
+				// tcp_mem holds the low, pressure and high thresholds in pages
+				if lim := strings.Fields(readString(procPath("sys/net/ipv4/tcp_mem"))); len(lim) == 3 {
+					c.SetVar("tcp_mem_low", pf(lim[0])*p.pageKiB())
+					c.SetVar("tcp_mem_pressure", pf(lim[1])*p.pageKiB())
+					c.SetVar("tcp_mem_high", pf(lim[2])*p.pageKiB())
+				}
+			}
 		case "UDP:":
 			b.Emit(p.chart("ipv4.sockstat_udp_sockets", func() *model.ChartDef {
 				return def("Networking", "udp", "ipv4.sockstat_udp_sockets", "UDP sockets", "sockets", "line", 5702, dims(model.AlgAbsolute, 1, 1, "inuse"))
 			}), map[string]float64{"inuse": kv["inuse"]})
+			if _, ok := kv["mem"]; ok {
+				b.Emit(p.chart("ipv4.sockstat_udp_mem", func() *model.ChartDef {
+					return def("Networking", "udp", "ipv4.sockstat_udp_mem", "UDP sockets memory", "KiB", "area", 5703, dims(model.AlgAbsolute, 1, 1, "mem"))
+				}), map[string]float64{"mem": kv["mem"] * p.pageKiB()})
+			}
+		case "RAW:":
+			b.Emit(p.chart("ipv4.sockstat_raw_sockets", func() *model.ChartDef {
+				return def("Networking", "raw", "ipv4.sockstat_raw_sockets", "IPv4 raw sockets", "sockets", "line", 5760, dims(model.AlgAbsolute, 1, 1, "inuse"))
+			}), map[string]float64{"inuse": kv["inuse"]})
+		case "FRAG:":
+			b.Emit(p.chart("ipv4.sockstat_frag_sockets", func() *model.ChartDef {
+				return def("Networking", "fragments", "ipv4.sockstat_frag_sockets", "IPv4 fragments in use", "fragments", "line", 5761, dims(model.AlgAbsolute, 1, 1, "inuse"))
+			}), map[string]float64{"inuse": kv["inuse"]})
 		}
 	}
+	for _, l := range mustLines(procPath("net/sockstat6")) {
+		f := strings.Fields(l)
+		if len(f) < 3 {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(f[0], ":"), "6"))
+		if proto == "udplite" {
+			continue
+		}
+		inuse := 0.0
+		for i := 1; i+1 < len(f); i += 2 {
+			if f[i] == "inuse" {
+				inuse = pf(f[i+1])
+			}
+		}
+		id := "ipv6.sockstat6_" + proto + "_sockets"
+		b.Emit(p.chart(id, func() *model.ChartDef {
+			return def("Networking", proto+"6", id, "IPv6 "+strings.ToUpper(proto)+" sockets", "sockets", "line", 5930, dims(model.AlgAbsolute, 1, 1, "inuse"))
+		}), map[string]float64{"inuse": inuse})
+	}
 }
+
+// pageKiB is the memory page size in KiB.
+func (p *Proc) pageKiB() float64 { return float64(os.Getpagesize()) / 1024 }
 
 func (p *Proc) softnet(b *Batch) {
 	lines, err := readLines(procPath("net/softnet_stat"))
@@ -700,32 +882,16 @@ func (p *Proc) cpufreq(b *Batch) {
 	b.Emit(c, vals)
 }
 
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func cpuNum(path string) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(filepath.Base(filepath.Dir(filepath.Dir(path))), "cpu"))
 	return n
-}
-
-func (p *Proc) zfs(b *Batch) {
-	lines, err := readLines(procPath("spl/kstat/zfs/arcstats"))
-	if err != nil {
-		return
-	}
-	m := map[string]float64{}
-	for _, l := range lines {
-		f := strings.Fields(l)
-		if len(f) == 3 {
-			m[f[0]] = pf(f[2])
-		}
-	}
-	if _, ok := m["size"]; !ok {
-		return
-	}
-	b.Emit(p.chart("zfs.arc_size", func() *model.ChartDef {
-		return def("ZFS", "arc", "zfs.arc_size", "ZFS ARC size", "MiB", "line", 6000, dims(model.AlgAbsolute, 1, 1<<20, "arcsz", "target", "min", "max"))
-	}), map[string]float64{"arcsz": m["size"], "target": m["c"], "min": m["c_min"], "max": m["c_max"]})
-	b.Emit(p.chart("zfs.hits", func() *model.ChartDef {
-		return def("ZFS", "arc", "zfs.hits", "ZFS ARC requests", "percentage", "stacked", 6001, dims(model.AlgPctOfIncRow, 1, 1, "hits", "misses"))
-	}), map[string]float64{"hits": m["hits"], "misses": m["misses"]})
 }
 
 // HostCores returns the number of CPU cores seen at last collection.

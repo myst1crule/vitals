@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -591,4 +592,134 @@ done
 		}
 		return false
 	})
+}
+
+// readAny reads one command the session sent, with its payload if it has one.
+func (h *harness) readAny() (words []string, payload string) {
+	h.t.Helper()
+	words = h.readCall()
+	if len(words) > 0 && words[0] == "FUNCTION_PAYLOAD" {
+		var lines []string
+		for {
+			l, err := h.in.ReadString('\n')
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			if strings.TrimSpace(l) == "FUNCTION_PAYLOAD_END" {
+				break
+			}
+			lines = append(lines, strings.TrimRight(l, "\n"))
+		}
+		payload = strings.Join(lines, "\n")
+	}
+	return words, payload
+}
+
+func (h *harness) reply(tx string, code int) {
+	h.feed(fmt.Sprintf("FUNCTION_RESULT_BEGIN %s %d application/json 0\n{\"status\":%d}\nFUNCTION_RESULT_END", tx, code, code))
+}
+
+func TestDynCfgAddUpdateRestore(t *testing.T) {
+	h := newHarness(t)
+	tpl := "go.d:collector:nginx"
+	h.feed(`CONFIG ` + tpl + ` create accepted template /collectors/jobs internal internal 'schema|add|enable|disable|test|userconfig' 0x0000 0x0000`)
+	w := h.readCall()
+	h.reply(w[1], 200)
+
+	// add a job: the name goes with the command, the configuration as payload
+	done := make(chan error, 1)
+	go func() {
+		r, err := h.m.ConfigCommand(tpl, "add", []byte(`{"url":"http://10.0.0.2/stub_status"}`), "role=admin", "web2")
+		if err == nil && r.Code != 200 {
+			err = fmt.Errorf("code %d", r.Code)
+		}
+		done <- err
+	}()
+	w, p := h.readAny()
+	if w[0] != "FUNCTION_PAYLOAD" || w[3] != "config "+tpl+" add web2" || !strings.Contains(p, "10.0.0.2") {
+		t.Fatalf("add: %q %q", w, p)
+	}
+	h.reply(w[1], 200)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.ConfigCommand(tpl, "add", nil, "role=admin", "bad name"); err == nil {
+		t.Fatal("a name with a space was accepted")
+	}
+	h.feed(`CONFIG ` + tpl + `:web2 create accepted job /collectors/jobs dyncfg 'type=dyncfg' 'schema get enable disable update restart test userconfig remove' 0x0000 0x0000`)
+	w = h.readCall()
+	if w[3] != "config "+tpl+":web2 enable" {
+		t.Fatalf("added job enable: %q", w)
+	}
+	h.reply(w[1], 202)
+	if _, err := h.m.ConfigCommand(tpl, "add", nil, "role=admin", "web2"); err == nil {
+		t.Fatal("a duplicate job was accepted")
+	}
+
+	// edit a job that comes from a file
+	h.feed(`CONFIG ` + tpl + `:local create accepted job /collectors/jobs stock 'type=stock' 'schema get enable disable update restart test userconfig' 0x0000 0x0000`)
+	w = h.readCall()
+	h.reply(w[1], 202)
+	go func() {
+		_, err := h.m.ConfigCommand(tpl+":local", "update", []byte(`{"url":"http://127.0.0.1:8080/status"}`), "role=admin")
+		done <- err
+	}()
+	w, p = h.readAny()
+	if w[3] != "config "+tpl+":local update" || !strings.Contains(p, "8080") {
+		t.Fatalf("update: %q %q", w, p)
+	}
+	h.reply(w[1], 200)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// the plugin restarts: it announces its module and its file jobs again
+	h.feed("CONFIG " + tpl + ":web2 delete\nCONFIG " + tpl + ":local delete")
+	h.feed(`CONFIG ` + tpl + ` create accepted template /collectors/jobs internal internal 'schema|add|enable|disable|test|userconfig' 0x0000 0x0000`)
+	var restored, enabled bool
+	for i := 0; i < 2; i++ {
+		w, p = h.readAny()
+		switch {
+		case w[0] == "FUNCTION_PAYLOAD" && w[3] == "config "+tpl+" add web2" && strings.Contains(p, "10.0.0.2"):
+			restored = true
+		case w[3] == "config "+tpl+" enable":
+			enabled = true
+		default:
+			t.Fatalf("unexpected after restart: %q", w)
+		}
+		h.reply(w[1], 200)
+	}
+	if !restored || !enabled {
+		t.Fatalf("restored %v enabled %v", restored, enabled)
+	}
+	h.feed(`CONFIG ` + tpl + `:local create accepted job /collectors/jobs stock 'type=stock' 'schema get enable disable update restart test userconfig' 0x0000 0x0000`)
+	w, p = h.readAny()
+	if w[3] != "config "+tpl+":local update" || !strings.Contains(p, "8080") {
+		t.Fatalf("the edit was not given back: %q %q", w, p)
+	}
+	h.reply(w[1], 200)
+	if w = h.readCall(); w[3] != "config "+tpl+":local enable" {
+		t.Fatalf("enable after restore: %q", w)
+	}
+	h.reply(w[1], 202)
+
+	// removing the added job forgets it
+	h.feed(`CONFIG ` + tpl + `:web2 create accepted job /collectors/jobs dyncfg 'type=dyncfg' 'schema get enable disable update restart test userconfig remove' 0x0000 0x0000`)
+	w = h.readCall()
+	h.reply(w[1], 202)
+	go func() {
+		_, err := h.m.ConfigCommand(tpl+":web2", "remove", nil, "role=admin")
+		done <- err
+	}()
+	w = h.readCall()
+	h.reply(w[1], 200)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.m.loadDyncfg(tpl + ":web2"); ok {
+		t.Fatal("removed job still saved")
+	}
+	if st, err := os.Stat(h.m.dyncfgPath(tpl + ":local")); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("saved edit: %v %v", st, err)
+	}
 }

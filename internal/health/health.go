@@ -1012,11 +1012,24 @@ func (h *Engine) resolver(in *Instance, this float64, now, after, before int64) 
 		h.mu.RLock()
 		other := h.inst[in.host.GUID()+"|"+in.chart.Def().ID+"|"+name]
 		if other == nil {
+			// like Netdata: prefer an alert of the same family (e.g. the same
+			// filesystem's charts), then any on the host
+			fam := in.chart.Def().Family
+			var any *Instance
 			for _, o := range h.inst {
-				if o.host == in.host && o.Name() == name {
+				if o.host != in.host || o.Name() != name {
+					continue
+				}
+				if fam != "" && o.chart.Def().Family == fam {
 					other = o
 					break
 				}
+				if any == nil {
+					any = o
+				}
+			}
+			if other == nil {
+				other = any
 			}
 		}
 		var ov float64

@@ -63,10 +63,43 @@ type ProcInfo struct {
 }
 
 type procPrev struct {
-	start  uint64
-	ticks  float64
-	rbytes float64
-	wbytes float64
+	start   uint64
+	ticks   float64
+	rbytes  float64
+	wbytes  float64
+	fdLimit float64 // soft RLIMIT_NOFILE, read once per process
+}
+
+// countFDs returns how many file descriptors pid has open, or -1 if they
+// cannot be read (another user's process when not running as root).
+func countFDs(pid string) float64 {
+	f, err := os.Open(procPath(pid, "fd"))
+	if err != nil {
+		return -1
+	}
+	defer f.Close()
+	n := 0
+	for {
+		names, err := f.Readdirnames(256)
+		n += len(names)
+		if err != nil {
+			break
+		}
+	}
+	return float64(n)
+}
+
+// fdSoftLimit reads the "Max open files" soft limit from /proc/<pid>/limits.
+func fdSoftLimit(pid string) float64 {
+	for _, l := range mustLines(procPath(pid, "limits")) {
+		if strings.HasPrefix(l, "Max open files") {
+			f := strings.Fields(l[len("Max open files"):])
+			if len(f) > 0 && f[0] != "unlimited" {
+				return pf(f[0])
+			}
+		}
+	}
+	return 0
 }
 
 // Apps groups processes into applications and users.
@@ -151,6 +184,8 @@ func (a *Apps) groupOf(name string, ppid, pid int) string {
 }
 
 type agg struct {
+	fds, fdPct                             float64
+	fdsKnown                               bool
 	cpu, mem, swap, threads, procs, rd, wr float64
 }
 
@@ -216,7 +251,13 @@ func (a *Apps) Collect(b *Batch) error {
 			}
 		}
 		cur := procPrev{start: start, ticks: ticks, rbytes: rb, wbytes: wb}
+		if p, ok := a.prev[pid]; ok && p.start == start && p.fdLimit > 0 {
+			cur.fdLimit = p.fdLimit
+		} else {
+			cur.fdLimit = fdSoftLimit(e.Name())
+		}
 		next[pid] = cur
+		fds := countFDs(e.Name())
 		var dCPU, dR, dW float64
 		if p, ok := a.prev[pid]; ok && p.start == start && dt > 0 {
 			dCPU = (ticks - p.ticks) / clkTck / dt * 100
@@ -258,6 +299,13 @@ func (a *Apps) Collect(b *Batch) error {
 			g.procs++
 			g.rd += dR
 			g.wr += dW
+			if fds >= 0 {
+				g.fds += fds
+				g.fdsKnown = true
+				if cur.fdLimit > 0 {
+					g.fdPct = max(g.fdPct, fds*100/cur.fdLimit)
+				}
+			}
 		}
 		snap = append(snap, ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: f[0], CPU: dCPU,
 			RSS: rss / (1 << 20), Swap: swap / (1 << 20), Threads: int(threads), ReadKBs: dR, WriteKBs: dW,
@@ -272,7 +320,34 @@ func (a *Apps) Collect(b *Batch) error {
 	}
 	a.emit(b, "apps", "Applications", 20000, byGroup)
 	a.emit(b, "users", "Users", 21000, byUser)
+	a.emitFDs(b, "app", "app_group", byGroup, 20100)
+	a.emitFDs(b, "user", "user", byUser, 21100)
 	return nil
+}
+
+// emitFDs publishes per-group file descriptor charts (Netdata's
+// app.fds_open_limit and user.fds_open_limit, which its alerts watch).
+func (a *Apps) emitFDs(b *Batch, prefix, label string, m map[string]*agg, prio int) {
+	for name, g := range m {
+		if !g.fdsKnown {
+			continue
+		}
+		sid := sanitize(name)
+		lim := a.charts[prefix+"."+sid+"_fds_open_limit"]
+		if lim == nil {
+			labels := map[string]string{label: name}
+			lim = &model.ChartDef{ID: prefix + "." + sid + "_fds_open_limit", Section: "Applications", Family: "fds", Context: prefix + ".fds_open_limit",
+				Title: "Open file descriptors limit utilization", Units: "percentage", Type: "line", Priority: prio, UpdateEvery: 1, Plugin: "apps",
+				Labels: labels, Dims: dims(model.AlgAbsolute, 1, 1, "limit")}
+			a.charts[lim.ID] = lim
+			open := &model.ChartDef{ID: prefix + "." + sid + "_fds_open", Section: "Applications", Family: "fds", Context: prefix + ".fds_open",
+				Title: "Open file descriptors", Units: "fds", Type: "line", Priority: prio + 1, UpdateEvery: 1, Plugin: "apps",
+				Labels: labels, Dims: dims(model.AlgAbsolute, 1, 1, "fds")}
+			a.charts[open.ID] = open
+		}
+		b.Emit(lim, map[string]float64{"limit": g.fdPct})
+		b.Emit(a.charts[prefix+"."+sid+"_fds_open"], map[string]float64{"fds": g.fds})
+	}
 }
 
 func (a *Apps) emit(b *Batch, prefix, section string, prio int, m map[string]*agg) {

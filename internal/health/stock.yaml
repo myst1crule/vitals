@@ -165,8 +165,8 @@
   component: Network
 
 - name: tcp_listen_overflows
-  on: ipv4.tcplistenissues
-  lookup: average -1m unaligned absolute of overflows
+  on: ip.tcp_accept_queue
+  lookup: average -1m unaligned absolute of ListenOverflows
   every: 10s
   warn: '$this > 1'
   crit: '$this > (($status == $CRITICAL) ? (0) : (5))'

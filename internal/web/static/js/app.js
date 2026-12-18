@@ -11,6 +11,7 @@ import alertsView from './views/alerts.js';
 import correlationsView from './views/correlations.js';
 import dashboardsView, { pinToDashboard } from './views/dashboards.js';
 import functionsView from './views/functions.js';
+import logsView from './views/logs.js';
 import settingsView from './views/settings.js';
 import aiView, { askAI } from './views/ai.js';
 
@@ -22,6 +23,7 @@ const ROUTES = [
   { path: 'correlations', label: 'Correlations', icon: 'correlate', view: correlationsView },
   { path: 'ai', label: 'AI assistant', icon: 'ai', view: aiView, level: VIEWER },
   { path: 'dashboards', label: 'Dashboards', icon: 'dashboards', view: dashboardsView },
+  { path: 'logs', label: 'Logs', icon: 'logs', view: logsView, level: VIEWER },
   { path: 'functions', label: 'Functions', icon: 'functions', view: functionsView, level: VIEWER },
   { path: 'settings', label: 'Settings', icon: 'settings', view: settingsView },
 ];

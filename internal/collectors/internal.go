@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"vitals/internal/engine"
@@ -62,10 +63,46 @@ type Self struct {
 	runner *Runner
 	charts map[string]*model.ChartDef
 	start  time.Time
+
+	// Src supplies the state of other subsystems; nil fields are skipped.
+	Src SelfSources
+
+	seenOnline  map[string]bool  // remote nodes seen connected since start
+	exportCycle map[string]int64 // last exporter cycle published
+}
+
+// SelfSources reports subsystem state for the agent's own charts. They use
+// Netdata's contexts (netdata.*), which its stock alerts watch.
+type SelfSources struct {
+	Plugins   func() []PluginState
+	Exporters func() []ExportState
+	Web       func() WebState
+	StoreErrs func() (io, fs int64)
+}
+
+// PluginState is an external plugin's availability.
+type PluginState struct {
+	Name    string
+	Running bool
+}
+
+// ExportState is an exporter's latest cycle, in samples.
+type ExportState struct {
+	Name                 string
+	Cycle                int64
+	Buffered, Sent, Lost float64
+}
+
+// WebState is the dashboard/API server's activity since start.
+type WebState struct {
+	Clients           float64 // open connections
+	Requests          float64 // completed requests (counter)
+	BytesIn, BytesOut float64 // counters
+	AvgMs, MaxMs      float64 // response times since the previous read
 }
 
 func NewSelf(e *engine.Engine, r *Runner) *Self {
-	return &Self{e: e, runner: r, charts: map[string]*model.ChartDef{}, start: time.Now()}
+	return &Self{e: e, runner: r, charts: map[string]*model.ChartDef{}, start: time.Now(), seenOnline: map[string]bool{}, exportCycle: map[string]int64{}}
 }
 
 func (s *Self) Name() string         { return "self" }
@@ -120,7 +157,109 @@ func (s *Self) Collect(b *Batch) error {
 		sortStrings(cids)
 		b.Emit(s.chart("vitals.collector_duration", "Collector run time", "ms", "line", 4, dims(model.AlgAbsolute, 1, 1, cids...)), cv)
 	}
+	s.netdataCharts(b)
 	return nil
+}
+
+// nd defines a chart with a Netdata context (netdata.*) in the agent section.
+func (s *Self) nd(id, family, title, units, typ string, prio int, labels map[string]string, d []model.DimDef) *model.ChartDef {
+	c := s.charts[id]
+	if c == nil || len(c.Dims) != len(d) {
+		ctx := id
+		if i := strings.LastIndexByte(id, '|'); i >= 0 { // per-instance charts: "context|instance"
+			ctx = id[:i]
+			id = strings.ReplaceAll(id, "|", "_")
+		}
+		c = &model.ChartDef{ID: id, Section: "Vitals Agent", Family: family, Context: ctx, Title: title, Units: units, Type: typ, Priority: 99100 + prio,
+			UpdateEvery: 5, Plugin: "self", Dims: d, Labels: map[string]string{"_ml": "off"}}
+		for k, v := range labels {
+			c.Labels[k] = v
+		}
+		s.charts[id] = c
+		if id != c.ID {
+			s.charts[c.ID] = c
+		}
+	}
+	return c
+}
+
+func (s *Self) netdataCharts(b *Batch) {
+	b.Emit(s.nd("netdata.uptime", "uptime", "Agent uptime", "seconds", "line", 0, nil, dims(model.AlgAbsolute, 1, 1, "uptime")),
+		map[string]float64{"uptime": time.Since(s.start).Seconds()})
+	if u, sy, ok := selfCPU(); ok {
+		b.Emit(s.nd("netdata.server_cpu", "cpu", "Agent CPU usage", "milliseconds/s", "stacked", 1, nil, dims(model.AlgIncremental, 1, 1000, "user", "system")),
+			map[string]float64{"user": u, "system": sy})
+	}
+	if s.Src.StoreErrs != nil {
+		io, fs := s.Src.StoreErrs()
+		b.Emit(s.nd("netdata.dbengine_global_errors", "dbengine", "Database errors", "errors/s", "line", 2, nil, dims(model.AlgIncremental, 1, 1, "io_errors", "fs_errors")),
+			map[string]float64{"io_errors": float64(io), "fs_errors": float64(fs)})
+	}
+	if s.Src.Web != nil {
+		w := s.Src.Web()
+		b.Emit(s.nd("netdata.clients", "api", "API and dashboard open connections", "connected clients", "line", 10, nil, dims(model.AlgAbsolute, 1, 1, "clients")),
+			map[string]float64{"clients": w.Clients})
+		b.Emit(s.nd("netdata.requests", "api", "API and dashboard requests", "requests/s", "line", 11, nil, dims(model.AlgIncremental, 1, 1, "requests")),
+			map[string]float64{"requests": w.Requests})
+		rs := dims(model.AlgIncremental, 8, 1000, "in", "out")
+		rs[1].Multiplier = -8
+		b.Emit(s.nd("netdata.net", "api", "API and dashboard network traffic", "kilobits/s", "area", 12, nil, rs),
+			map[string]float64{"in": w.BytesIn, "out": w.BytesOut})
+		b.Emit(s.nd("netdata.response_time", "api", "API response time", "milliseconds/request", "line", 13, nil, dims(model.AlgAbsolute, 1, 1000, "average", "max")),
+			map[string]float64{"average": w.AvgMs * 1000, "max": w.MaxMs * 1000})
+	}
+	if s.Src.Plugins != nil {
+		for _, p := range s.Src.Plugins() {
+			if !p.Running {
+				continue // the chart stops updating: Netdata's alert fires on its age
+			}
+			b.Emit(s.nd("netdata.plugin_availability_status|"+sanitize(p.Name), "plugins", "Plugin availability status", "status", "line", 20,
+				map[string]string{"_collect_plugin": p.Name, "plugin": p.Name}, dims(model.AlgAbsolute, 1, 1, "available")), map[string]float64{"available": 1})
+		}
+	}
+	if s.Src.Exporters != nil {
+		for _, x := range s.Src.Exporters() {
+			if x.Cycle == 0 || x.Cycle == s.exportCycle[x.Name] {
+				continue // only publish new buffering cycles, so their age is meaningful
+			}
+			s.exportCycle[x.Name] = x.Cycle
+			b.Emit(s.nd("netdata.exporting_data_size|"+sanitize(x.Name), "exporting", "Exporting data size", "metrics", "line", 30,
+				map[string]string{"exporting_instance": x.Name}, dims(model.AlgAbsolute, 1, 1, "buffered", "lost", "sent")),
+				map[string]float64{"buffered": x.Buffered, "lost": x.Lost, "sent": x.Sent})
+		}
+	}
+	// child nodes streaming to this agent, as Netdata counts them
+	counts := map[string]map[string]float64{"permanent": {}, "ephemeral": {}}
+	remote := false
+	for _, h := range s.e.Hosts() {
+		if h.Local || h.Virtual() != "" {
+			continue
+		}
+		remote = true
+		kind := "permanent"
+		if h.Info().Labels["_is_ephemeral"] == "true" {
+			kind = "ephemeral"
+		}
+		switch {
+		case h.Online():
+			s.seenOnline[h.GUID()] = true
+			counts[kind]["connected"]++
+		case s.seenOnline[h.GUID()]:
+			counts[kind]["stale_disconnected"]++
+		default:
+			counts[kind]["stale_archived"]++
+		}
+	}
+	if remote {
+		for i, kind := range []string{"permanent", "ephemeral"} {
+			d := dims(model.AlgAbsolute, 1, 1, "connected", "replicating", "stale_replicating", "stale_archived", "stale_disconnected")
+			for j := range d {
+				d[j].Name = strings.ReplaceAll(d[j].ID, "_", " ")
+			}
+			b.Emit(s.nd("netdata.streaming_inbound|"+kind, "streaming", "Inbound streaming connections", "nodes", "stacked", 40+i,
+				map[string]string{"type": kind}, d), counts[kind])
+		}
+	}
 }
 
 func sortStrings(s []string) {
@@ -129,4 +268,13 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// selfCPU returns the agent's user and system CPU time in microseconds.
+func selfCPU() (user, sys float64, ok bool) {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0, 0, false
+	}
+	return float64(ru.Utime.Sec)*1e6 + float64(ru.Utime.Usec), float64(ru.Stime.Sec)*1e6 + float64(ru.Stime.Usec), true
 }

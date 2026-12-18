@@ -69,6 +69,46 @@ type ndResponse struct {
 	ErrorMessage   string              `json:"error_message"`
 	ErrorMessage2  string              `json:"errorMessage"`
 	Message        string              `json:"message"`
+	Charts         map[string]FnChart  `json:"charts"`
+	DefaultCharts  [][]string          `json:"default_charts"`
+	GroupBy        map[string]struct {
+		Name    string   `json:"name"`
+		Columns []string `json:"columns"`
+	} `json:"group_by"`
+	// log explorers (Netdata's facets API)
+	Facets []struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Order   int    `json:"order"`
+		Options []struct {
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Count int    `json:"count"`
+		} `json:"options"`
+	} `json:"facets"`
+	Histogram *struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Chart struct {
+			Result struct {
+				Labels []string            `json:"labels"`
+				Data   [][]json.RawMessage `json:"data"`
+			} `json:"result"`
+			View struct {
+				Dimensions struct {
+					IDs   []string `json:"ids"`
+					Names []string `json:"names"`
+				} `json:"dimensions"`
+			} `json:"view"`
+		} `json:"chart"`
+	} `json:"histogram"`
+	AvailableHistograms []Option `json:"available_histograms"`
+	Items               struct {
+		Evaluated   int `json:"evaluated"`
+		Matched     int `json:"matched"`
+		Returned    int `json:"returned"`
+		MaxToReturn int `json:"max_to_return"`
+	} `json:"items"`
 }
 
 // RequiredSelectors extracts the parameters a Netdata function response asks for.
@@ -163,16 +203,32 @@ func FromNetdata(name string, code int, contentType string, body []byte) (*Table
 		}
 		return t, nil
 	}
+	if r.HasHistory && (len(r.Facets) > 0 || r.Histogram != nil) {
+		return logsFromNetdata(t, &r), nil
+	}
+	needed := map[string]bool{}
+	for _, c := range r.Charts {
+		for _, k := range c.Columns {
+			needed[k] = true
+		}
+	}
+	for _, g := range r.GroupBy {
+		if len(g.Columns) > 0 {
+			needed[g.Columns[0]] = true
+		}
+	}
 	type col struct {
-		key string
-		c   ndColumn
+		key    string
+		c      ndColumn
+		hidden bool
 	}
 	var cols []col
 	for k, c := range r.Columns {
-		if c.Dummy || c.Visual == "rowOptions" || c.Type == "none" || (c.Visible != nil && !*c.Visible) {
+		hidden := c.Visible != nil && !*c.Visible
+		if c.Dummy || c.Visual == "rowOptions" || c.Type == "none" || hidden && !needed[k] {
 			continue
 		}
-		cols = append(cols, col{k, c})
+		cols = append(cols, col{k, c, hidden})
 	}
 	sort.Slice(cols, func(i, j int) bool { return cols[i].c.Index < cols[j].c.Index })
 	for _, c := range cols {
@@ -192,6 +248,9 @@ func FromNetdata(name string, code int, contentType string, body []byte) (*Table
 		label := c.c.Name
 		if label == "" {
 			label = c.key
+		}
+		if c.hidden {
+			typ = "hidden"
 		}
 		t.Columns = append(t.Columns, Column{Key: c.key, Label: label, Type: typ, Unit: unit, Wide: c.c.FullWidth || c.c.Wrap})
 		if typ == "string" && (c.c.Filter == "multiselect" || c.c.Filter == "facet") && len(t.Facets) < 6 {
@@ -219,7 +278,174 @@ func FromNetdata(name string, code int, contentType string, body []byte) (*Table
 		t.Sort = t.Columns[0].Key
 		t.Desc = false
 	}
+	// function charts
+	have := map[string]bool{}
+	for _, c := range t.Columns {
+		have[c.Key] = true
+	}
+	for id, c := range r.Charts {
+		var keep []string
+		for _, k := range c.Columns {
+			if have[k] {
+				keep = append(keep, k)
+			}
+		}
+		if len(keep) == 0 {
+			continue
+		}
+		if t.Charts == nil {
+			t.Charts = map[string]FnChart{}
+		}
+		t.Charts[id] = FnChart{Name: firstNonEmpty(c.Name, id), Type: c.Type, Columns: keep}
+	}
+	for id, g := range r.GroupBy {
+		if len(g.Columns) > 0 && have[g.Columns[0]] {
+			t.GroupBy = append(t.GroupBy, FnGroupBy{ID: id, Name: strings.TrimPrefix(firstNonEmpty(g.Name, id), "Group by "), Column: g.Columns[0]})
+		}
+	}
+	sort.Slice(t.GroupBy, func(i, j int) bool { return t.GroupBy[i].Name < t.GroupBy[j].Name })
+	for _, d := range r.DefaultCharts {
+		if len(d) == 2 {
+			if _, ok := t.Charts[d[0]]; ok {
+				t.DefaultCharts = append(t.DefaultCharts, d)
+			}
+		}
+	}
 	return t, nil
+}
+
+// logsFromNetdata converts the response of a Netdata log explorer (the
+// systemd-journal or windows-events plugin) into Vitals' log model.
+func logsFromNetdata(t *Table, r *ndResponse) *Table {
+	info := &LogsInfo{Direction: "backward", Filters: map[string][]string{}}
+	info.Items = LogItems{Evaluated: r.Items.Evaluated, Matched: r.Items.Matched, Returned: r.Items.Returned, Max: r.Items.MaxToReturn}
+	var sel []Selector
+	for _, s := range t.Selectors {
+		if s.ID == "__logs_sources" {
+			info.Sources = s.Options
+			info.Source = s.Selected
+			continue
+		}
+		sel = append(sel, s)
+	}
+	t.Selectors = sel
+	for _, f := range r.Facets {
+		lf := LogFacet{ID: f.ID, Name: firstNonEmpty(f.Name, f.ID)}
+		for _, o := range f.Options {
+			lf.Options = append(lf.Options, FacetOption{ID: o.ID, Name: firstNonEmpty(o.Name, o.ID), Count: o.Count})
+		}
+		info.Facets = append(info.Facets, lf)
+	}
+	info.Histograms = r.AvailableHistograms
+	if h := r.Histogram; h != nil && len(h.Chart.Result.Labels) > 1 {
+		hist := &Histogram{Field: h.ID, Name: firstNonEmpty(h.Name, h.ID)}
+		labels := h.Chart.Result.Labels[1:]
+		names := h.Chart.View.Dimensions.Names
+		for i, l := range labels {
+			n := l
+			if len(names) == len(labels) {
+				n = names[i]
+			}
+			hist.Series = append(hist.Series, Option{l, n})
+		}
+		var prev int64
+		for _, row := range h.Chart.Result.Data {
+			if len(row) == 0 {
+				continue
+			}
+			var ts float64
+			json.Unmarshal(row[0], &ts)
+			b := []int64{int64(ts / 1000)}
+			for _, cell := range row[1:] {
+				var v float64
+				var arr []float64
+				if json.Unmarshal(cell, &arr) == nil && len(arr) > 0 {
+					v = arr[0]
+				} else {
+					json.Unmarshal(cell, &v)
+				}
+				b = append(b, int64(v))
+			}
+			if prev > 0 && hist.Step == 0 {
+				hist.Step = b[0] - prev
+			}
+			prev = b[0]
+			hist.Buckets = append(hist.Buckets, b)
+		}
+		if hist.Step <= 0 {
+			hist.Step = 1
+		}
+		if n := len(hist.Buckets); n > 0 {
+			info.After, info.Before = hist.Buckets[0][0], hist.Buckets[n-1][0]+hist.Step
+		}
+		info.Histogram = hist
+	}
+	// rows: the fixed columns of the explorer, and every field for the details
+	tsCol := -1
+	byName := map[string]int{}
+	for k, c := range r.Columns {
+		if c.Visual == "rowOptions" || c.Dummy {
+			continue
+		}
+		if c.Type == "timestamp" && tsCol < 0 {
+			tsCol = c.Index
+			continue
+		}
+		byName[k] = c.Index
+	}
+	t.Title = "Logs"
+	t.Sort, t.Desc = "timestamp", true
+	t.Columns = []Column{{Key: "timestamp", Label: "Time", Type: "time"}, {Key: "PRIORITY", Label: "Priority", Type: "status"},
+		{Key: "SYSLOG_IDENTIFIER", Label: "Source", Type: "string"}, {Key: "_SYSTEMD_UNIT", Label: "Unit", Type: "string"},
+		{Key: "_HOSTNAME", Label: "Host", Type: "string"}, {Key: "MESSAGE", Label: "Message", Type: "string", Wide: true},
+		{Key: "fields", Label: "Fields", Type: "detail"}}
+	for _, raw := range r.Data {
+		var row []any
+		if json.Unmarshal(raw, &row) != nil {
+			continue
+		}
+		fields := map[string]string{}
+		for k, i := range byName {
+			if i >= 0 && i < len(row) && row[i] != nil {
+				if v := str(row[i]); v != "" {
+					fields[k] = v
+				}
+			}
+		}
+		var ts float64
+		if tsCol >= 0 && tsCol < len(row) {
+			ts, _ = row[tsCol].(float64)
+		}
+		usec := int64(ts)
+		if ts < 1e14 { // msec or sec
+			usec = int64(ts * 1e3)
+			if ts < 1e11 {
+				usec = int64(ts * 1e6)
+			}
+		}
+		if info.Newest == 0 || usec > info.Newest {
+			info.Newest = usec
+		}
+		if info.Oldest == 0 || usec < info.Oldest {
+			info.Oldest = usec
+		}
+		src := firstNonEmpty(fields["SYSLOG_IDENTIFIER"], fields["_COMM"], fields["Provider"])
+		unit := firstNonEmpty(fields["_SYSTEMD_UNIT"], fields["_SYSTEMD_USER_UNIT"], fields["Channel"])
+		t.Rows = append(t.Rows, []any{float64(usec) / 1e6, prioName(firstNonEmpty(fields["PRIORITY"], fields["Level"])), src, unit,
+			firstNonEmpty(fields["_HOSTNAME"], fields["Computer"]), firstNonEmpty(fields["MESSAGE"], fields["Message"]), fields})
+	}
+	if info.Items.Returned == 0 {
+		info.Items.Returned = len(t.Rows)
+	}
+	t.Logs = info
+	t.Facets = nil
+	return t
+}
+
+// IsLogsFunction reports whether a function is a log explorer, so that
+// callers pass it the explorer's arguments with Netdata's names.
+func IsLogsFunction(name, tags string) bool {
+	return name == "logs" || strings.Contains(tags, "logs") || strings.HasSuffix(name, "systemd-journal") || strings.HasSuffix(name, "windows-events")
 }
 
 func cellValue(v any, c ndColumn) any {

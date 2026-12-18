@@ -8,11 +8,14 @@
 package storage
 
 import (
+	"errors"
 	"log"
 	"math"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -55,6 +58,8 @@ type Store struct {
 	series map[string]*series
 	stop   chan struct{}
 	wg     sync.WaitGroup
+
+	ioErrs, fsErrs atomic.Int64
 }
 
 // Open opens (or creates) a store in dir.
@@ -83,6 +88,19 @@ func Open(dir string, cfg []TierConfig) (*Store, error) {
 
 // Tiers returns the number of tiers.
 func (s *Store) Tiers() int { return len(s.tiers) }
+
+// countErr counts a failed write: filesystem errors (full, read-only or
+// over quota) apart from other I/O errors, like Netdata's dbengine.
+func (s *Store) countErr(err error) {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.EROFS) {
+		s.fsErrs.Add(1)
+	} else {
+		s.ioErrs.Add(1)
+	}
+}
+
+// Errors returns how many writes failed since start: I/O and filesystem errors.
+func (s *Store) Errors() (io, fs int64) { return s.ioErrs.Load(), s.fsErrs.Load() }
 
 func (s *Store) getSeries(key string, every int64) *series {
 	s.mu.RLock()
@@ -165,6 +183,7 @@ func (s *Store) pageFor(key string, sr *series, ti int, kind byte, t, every int6
 	if p != nil && (p.start != start || p.every != every) {
 		if p.dirty {
 			if err := tr.write(key, p); err != nil {
+				s.countErr(err)
 				log.Printf("storage: write tier%d: %v", ti, err)
 			}
 		}
@@ -220,6 +239,7 @@ func (s *Store) flushSeries(key string, sr *series, final bool) {
 	for ti, p := range sr.open {
 		if p != nil && p.dirty {
 			if err := s.tiers[ti].write(key, p); err != nil {
+				s.countErr(err)
 				log.Printf("storage: flush tier%d: %v", ti, err)
 			}
 			p.dirty = false

@@ -107,6 +107,24 @@ type Exporter struct {
 	lastErr  string
 	lastSent int64
 	sent     int64
+	cycles   int64 // export cycles that had samples to send
+	last     CycleStats
+}
+
+// CycleStats describes the latest export cycle, in samples.
+type CycleStats struct {
+	Name                 string
+	Cycle                int64
+	Buffered, Sent, Lost int64
+}
+
+// Stats returns the latest cycle's counts.
+func (x *Exporter) Stats() CycleStats {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	st := x.last
+	st.Name, st.Cycle = x.cfg.Name, x.cycles
+	return st
 }
 
 // New creates an exporter.
@@ -144,6 +162,14 @@ func (x *Exporter) Run(ctx context.Context) {
 		samples := Collect(x.e, x.cfg.Hosts, x.cfg.Charts, every)
 		err := x.send(samples)
 		x.mu.Lock()
+		if len(samples) > 0 {
+			x.cycles++
+			n := int64(len(samples))
+			x.last = CycleStats{Buffered: n, Sent: n}
+			if err != nil {
+				x.last.Sent, x.last.Lost = 0, n
+			}
+		}
 		if err != nil {
 			x.lastErr = err.Error()
 			log.Printf("export %s: %v", x.cfg.Name, err)

@@ -4,10 +4,8 @@ package functions
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -44,6 +42,28 @@ type Table struct {
 	// Selectors are parameters the function needs, with their choices.
 	Selectors []Selector `json:"selectors,omitempty"`
 	Source    string     `json:"source,omitempty"`
+	// Logs is set by log explorers (has_history functions).
+	Logs *LogsInfo `json:"logs,omitempty"`
+	// Charts aggregate numeric columns, grouped by the values of a column
+	// (Netdata's "charts", "default_charts" and "group_by").
+	Charts        map[string]FnChart `json:"charts,omitempty"`
+	DefaultCharts [][]string         `json:"default_charts,omitempty"` // [chart id, group-by id]
+	GroupBy       []FnGroupBy        `json:"group_by,omitempty"`
+}
+
+// FnGroupBy is a column charts can be grouped by.
+type FnGroupBy struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Column string `json:"column"`
+}
+
+// FnChart sums columns of a function table (or counts its rows when it
+// names none) for each value of a group-by column.
+type FnChart struct {
+	Name    string   `json:"name"`
+	Type    string   `json:"type"` // bar | stacked-bar | doughnut
+	Columns []string `json:"columns"`
 }
 
 // Info describes an available function.
@@ -64,10 +84,8 @@ func List() []Info {
 		{Name: "processes", Title: "Processes", Description: "Live process table with CPU, memory, threads and disk I/O"},
 		{Name: "network-connections", Title: "Network connections", Description: "Open TCP/UDP sockets with owning process"},
 	}
-	if _, err := exec.LookPath("journalctl"); err == nil {
-		out = append(out, Info{Name: "logs", Title: "Logs (systemd journal)", Description: "Search the systemd journal", Params: []string{"since", "priority", "unit", "query", "limit"}})
-	} else if logFile() != "" {
-		out = append(out, Info{Name: "logs", Title: "Logs (" + logFile() + ")", Description: "Search the system log", Params: []string{"query", "limit"}})
+	if len(logSources()) > 0 {
+		out = append(out, Info{Name: "logs", Title: "Logs", Description: "Explore the systemd journal and log files: full-text search, facets, histogram and live tail", Tags: "logs"})
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		out = append(out, Info{Name: "systemd-services", Title: "systemd services", Description: "State of all systemd service units"})
@@ -104,10 +122,46 @@ func Run(name string, args map[string]string) (*Table, error) {
 		return nil, fmt.Errorf("unknown function %q", name)
 	}
 	if t != nil {
+		if t.Rows == nil {
+			t.Rows = [][]any{}
+		}
 		t.Name = name
 		t.Updated = time.Now().Unix()
+		addCharts(t)
 	}
 	return t, err
+}
+
+func gb(cols ...string) []FnGroupBy {
+	var out []FnGroupBy
+	for _, c := range cols {
+		k, n, _ := strings.Cut(c, "=")
+		out = append(out, FnGroupBy{ID: k, Name: n, Column: k})
+	}
+	return out
+}
+
+// addCharts adds the charts of the built-in tables.
+func addCharts(t *Table) {
+	switch t.Name {
+	case "processes":
+		t.Charts = map[string]FnChart{"cpu": {"CPU", "stacked-bar", []string{"cpu"}}, "memory": {"Memory", "stacked-bar", []string{"rss", "swap"}},
+			"io": {"Disk I/O", "stacked-bar", []string{"read", "write"}}, "threads": {"Threads", "bar", []string{"threads"}}, "count": {"Processes", "bar", nil}}
+		t.GroupBy = gb("group=App group", "user=User", "name=Name", "state=State")
+		t.DefaultCharts = [][]string{{"cpu", "group"}, {"memory", "group"}}
+	case "network-connections":
+		t.Charts = map[string]FnChart{"count": {"Connections", "bar", nil}, "queues": {"Socket queues", "stacked-bar", []string{"txq", "rxq"}}}
+		t.GroupBy = gb("state=State", "process=Process", "protocol=Protocol", "remote=Remote address", "lport=Local port")
+		t.DefaultCharts = [][]string{{"count", "state"}, {"count", "process"}}
+	case "mount-points":
+		t.Charts = map[string]FnChart{"space": {"Disk space", "stacked-bar", []string{"used", "avail"}}, "count": {"Mount points", "bar", nil}}
+		t.GroupBy = gb("fstype=Type", "device=Device", "mount=Mount point")
+		t.DefaultCharts = [][]string{{"space", "mount"}}
+	case "systemd-services":
+		t.Charts = map[string]FnChart{"count": {"Services", "bar", nil}}
+		t.GroupBy = gb("active=Active", "sub=Sub-state", "load=Load")
+		t.DefaultCharts = [][]string{{"count", "sub"}}
+	}
 }
 
 func processes() (*Table, error) {
@@ -244,92 +298,7 @@ func connections() (*Table, error) {
 	return t, nil
 }
 
-func logFile() string {
-	for _, f := range []string{"/var/log/syslog", "/var/log/messages"} {
-		if _, err := os.Stat(f); err == nil {
-			return f
-		}
-	}
-	return ""
-}
-
 var prioNames = []string{"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"}
-
-func logs(args map[string]string) (*Table, error) {
-	limit, _ := strconv.Atoi(args["limit"])
-	if limit <= 0 || limit > 5000 {
-		limit = 500
-	}
-	t := &Table{Title: "Logs", Sort: "time", Desc: true, Facets: []string{"priority", "source", "unit"},
-		Columns: []Column{{"time", "Time", "time", "", false}, {"priority", "Priority", "status", "", false}, {"source", "Source", "string", "", false},
-			{"unit", "Unit", "string", "", false}, {"pid", "PID", "number", "", false}, {"message", "Message", "string", "", true}}}
-	if _, err := exec.LookPath("journalctl"); err == nil {
-		cargs := []string{"-o", "json", "--no-pager", "-n", strconv.Itoa(limit), "-r"}
-		if s := args["since"]; s != "" {
-			if _, err := strconv.Atoi(strings.TrimPrefix(s, "-")); err == nil {
-				s = "-" + strings.TrimPrefix(s, "-") + "s"
-			}
-			cargs = append(cargs, "--since", sanitizeArg(s))
-		}
-		if p := args["priority"]; p != "" {
-			cargs = append(cargs, "-p", sanitizeArg(p))
-		}
-		if u := args["unit"]; u != "" {
-			cargs = append(cargs, "-u", sanitizeArg(u))
-		}
-		if q := args["query"]; q != "" {
-			cargs = append(cargs, "-g", q, "--case-sensitive=false")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, "journalctl", cargs...).Output()
-		if err != nil && len(out) == 0 {
-			if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-				return nil, fmt.Errorf("journalctl: %s", strings.TrimSpace(string(ee.Stderr)))
-			}
-			return t, nil // no matches
-		}
-		for _, line := range bytes.Split(out, []byte("\n")) {
-			if len(line) == 0 {
-				continue
-			}
-			var m map[string]any
-			if json.Unmarshal(line, &m) != nil {
-				continue
-			}
-			ts, _ := strconv.ParseInt(str(m["__REALTIME_TIMESTAMP"]), 10, 64)
-			prio, _ := strconv.Atoi(str(m["PRIORITY"]))
-			pn := "info"
-			if prio >= 0 && prio < len(prioNames) {
-				pn = prioNames[prio]
-			}
-			src := str(m["SYSLOG_IDENTIFIER"])
-			if src == "" {
-				src = str(m["_COMM"])
-			}
-			pid, _ := strconv.Atoi(str(m["_PID"]))
-			t.Rows = append(t.Rows, []any{ts / 1e6, pn, src, str(m["_SYSTEMD_UNIT"]), pid, str(m["MESSAGE"])})
-		}
-		return t, nil
-	}
-	lf := logFile()
-	if lf == "" {
-		return nil, fmt.Errorf("no journal or syslog file available")
-	}
-	lines, err := tail(lf, limit*4)
-	if err != nil {
-		return nil, err
-	}
-	q := strings.ToLower(args["query"])
-	for i := len(lines) - 1; i >= 0 && len(t.Rows) < limit; i-- {
-		l := lines[i]
-		if q != "" && !strings.Contains(strings.ToLower(l), q) {
-			continue
-		}
-		t.Rows = append(t.Rows, []any{nil, "info", "", "", 0, l})
-	}
-	return t, nil
-}
 
 func str(v any) string {
 	switch x := v.(type) {
@@ -356,33 +325,6 @@ func sanitizeArg(s string) string {
 		}
 		return -1
 	}, strings.TrimLeft(s, "-")) // never allow injecting options
-}
-
-func tail(path string, n int) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	st, _ := f.Stat()
-	off := st.Size() - int64(n)*200
-	if off < 0 {
-		off = 0
-	}
-	f.Seek(off, 0)
-	var out []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		out = append(out, sc.Text())
-	}
-	if off > 0 && len(out) > 0 {
-		out = out[1:]
-	}
-	if len(out) > n {
-		out = out[len(out)-n:]
-	}
-	return out, nil
 }
 
 func services() (*Table, error) {
