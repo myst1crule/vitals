@@ -328,8 +328,9 @@ export function logExplorer(el, { host, fname }) {
         h('div', { class: 'tt-h' }, fmtT(b[0]), ' – ', fmtT(b[0] + hg.step)),
         lines.length ? lines.map(([s, v, c]) => h('div', { class: 'tt-r' }, h('span', { class: 'sw', style: { background: c } }), h('span', { class: 'grow' }, s.name), h('b', null, fmtNum(v))))
           : h('div', { class: 'faint' }, 'no entries'),
-        lines.length > 1 ? h('div', { class: 'tt-r tt-t' }, h('span', { class: 'grow' }, 'Total'), h('b', null, fmtNum(totals[i]))) : ''));
+        lines.length > 1 ? h('div', { class: 'tt-r tt-t' }, h('span', { class: 'grow' }, 'Total'), h('b', null, fmtNum(totals[i]))) : ''), svg);
     });
+    tip.onhide = () => hover.setAttribute('visibility', 'hidden');
     svg.addEventListener('mouseleave', () => { hover.setAttribute('visibility', 'hidden'); tip.hide(); });
     svg.addEventListener('mousedown', ev => { drag = idxAt(ev); ev.preventDefault(); });
     const up = ev => {

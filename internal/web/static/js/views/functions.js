@@ -1,7 +1,7 @@
 // Functions: live tables executed on a node (processes, connections, logs, services, mounts),
 // plus the functions external plugins register (go.d, apps, systemd-journal, ...).
 
-import { h, api, qs, icon, fmtNum, fmtTime, fmtDuration, fmtUnits, debounce, seriesStyle, floatTip } from '../util.js';
+import { h, api, qs, icon, fmtNum, fmtTime, fmtDuration, fmtUnits, debounce, seriesStyle, floatTip, keepScroll, whenIdle, setTabs } from '../util.js';
 import { S, on, nodeName } from '../state.js';
 import { logExplorer } from './logs.js';
 
@@ -66,7 +66,7 @@ export default function functionsView(root, params) {
   }
 
   function renderTabs() {
-    tabs.replaceChildren(...list.map(f => h('button', {
+    setTabs(tabs, list.map(f => h('button', {
       class: f.name === fname ? 'on' : '',
       title: [f.description, f.source && f.source !== 'built-in' ? 'From ' + f.source : ''].filter(Boolean).join('\n'),
       onclick: () => { location.hash = '#/functions/' + f.name; },
@@ -117,10 +117,13 @@ export default function functionsView(root, params) {
       const t = await api('function?' + qs(args));
       if (my !== gen) return;
       if (!table || table.name !== t.name) { sortKey = t.sort; desc = t.desc; for (const k of Object.keys(facetSel)) delete facetSel[k]; }
+      // a refresh waits while the user scrolls or touches the table
+      await new Promise(res => whenIdle(res));
+      if (my !== gen) return;
       table = t;
       renderSelectors(t);
       info.textContent = `${t.rows.length} rows · ${fmtTime(t.updated || Date.now() / 1000)}`;
-      draw();
+      draw(true);
     } catch (e) {
       if (my !== gen) return;
       info.textContent = '';
@@ -147,7 +150,9 @@ export default function functionsView(root, params) {
     }
   }
 
-  function draw() {
+  // draw renders the table; refresh keeps the rows where they were
+  // scrolled, other redraws (a new sort, a filter) start at the top row.
+  function draw(refresh) {
     const t = table;
     if (!t) return;
     const cols = t.columns;
@@ -176,7 +181,7 @@ export default function functionsView(root, params) {
     }
     drawCharts(t, rows, idx);
     const shown = rows.slice(0, 2000);
-    box.replaceChildren(
+    keepScroll(box, () => box.replaceChildren(
       t.info ? h('div', { class: 'faint', style: { padding: '8px 10px' } }, t.info) : '',
       h('div', { class: 'table-wrap', style: { maxHeight: 'calc(100vh - 290px)', overflowY: 'auto' } }, h('table', { class: 't' },
         h('thead', null, h('tr', null, cols.map(c => c.type === 'hidden' || c.type === 'detail' ? null : h('th', {
@@ -184,7 +189,7 @@ export default function functionsView(root, params) {
           onclick: () => { if (sortKey === c.key) desc = !desc; else { sortKey = c.key; desc = c.type !== 'string'; } draw(); },
         }, c.label, c.unit && c.type !== 'number' ? ` (${c.unit})` : '', sortKey === c.key ? (desc ? ' ↓' : ' ↑') : '')))),
         h('tbody', null, shown.map(r => h('tr', null, cols.map((c, i) => c.type === 'hidden' || c.type === 'detail' ? null : cell(c, r[i]))))))),
-      rows.length > shown.length ? h('div', { class: 'faint', style: { padding: '8px 10px' } }, `Showing ${shown.length} of ${rows.length} rows; refine the filter to see more.`) : '');
+      rows.length > shown.length ? h('div', { class: 'faint', style: { padding: '8px 10px' } }, `Showing ${shown.length} of ${rows.length} rows; refine the filter to see more.`) : ''), refresh === true);
   }
 
   // ---- function charts: numeric columns summed for each value of a group-by column ----
@@ -235,7 +240,7 @@ export default function functionsView(root, params) {
         h('span', { class: 'val' }, fmt(it.sum)));
       const show = ev => tip.show(ev.clientX, ev.clientY, h('div', null, h('div', { class: 'tt-h' }, `${g.name}: ${it.k}`),
         names.map((n, j) => h('div', { class: 'tt-r' }, h('span', { class: 'sw', style: { background: colors[j] } }), h('span', { class: 'grow' }, n), h('b', null, fmt(it.a[j])))),
-        names.length > 1 ? h('div', { class: 'tt-r tt-t' }, h('span', { class: 'grow' }, 'Total'), h('b', null, fmt(it.sum))) : ''));
+        names.length > 1 ? h('div', { class: 'tt-r tt-t' }, h('span', { class: 'grow' }, 'Total'), h('b', null, fmt(it.sum))) : ''), row);
       row.addEventListener('mousemove', show);
       row.addEventListener('mouseleave', () => tip.hide());
       if (!it.other) row.addEventListener('click', () => { if (idx[g.column] != null && (t.facets || []).includes(g.column)) { facetSel[g.column] = it.k === '(empty)' ? '' : it.k; draw(); } });

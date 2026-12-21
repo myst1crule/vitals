@@ -253,14 +253,16 @@ export function popupMenu(anchor, items, opts = {}) {
   left = Math.max(8, Math.min(left, window.innerWidth - m.offsetWidth - 8));
   m.style.left = left + 'px';
   openMenu = m;
-  setTimeout(() => document.addEventListener('mousedown', outside), 0);
+  // pointerdown, not mousedown: iOS sends no mouse events for a tap on
+  // plain text or the page background, so the menu would stay open.
+  setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
   return m;
 }
 
 function outside(e) { if (openMenu && !openMenu.contains(e.target)) closeMenu(); }
 export function closeMenu() {
   if (openMenu) { openMenu.remove(); openMenu = null; }
-  document.removeEventListener('mousedown', outside);
+  document.removeEventListener('pointerdown', outside, true);
 }
 
 export function statusPill(status) {
@@ -296,17 +298,87 @@ export function localInput(ts) {
 }
 
 // floatTip is a tooltip that follows the pointer (for SVG and bar charts).
+// Mouse users lose it on mouseleave; on a phone, where a tap shows it and
+// there is no mouseleave, a tap anywhere else or a scroll hides it.
+const tips = new Set();
+let selfScrollUntil = 0; // scrolls before this time are keepScroll's own
+const userScroll = () => performance.now() > selfScrollUntil;
+function hideTips(e) {
+  for (const t of tips) if (!e || !t.owner || !t.owner.isConnected || !t.owner.contains(e.target)) t.hide();
+}
+document.addEventListener('pointerdown', hideTips, true);
+document.addEventListener('scroll', () => { if (userScroll()) hideTips(); }, { capture: true, passive: true });
+
 export function floatTip() {
   let el = null;
-  return {
-    show(x, y, content) {
+  const t = {
+    owner: null,
+    // show draws the tip at (x, y); owner is the element it describes, so a
+    // tap inside it doesn't close the tip it is about to redraw.
+    show(x, y, content, owner) {
       if (!el) { el = h('div', { class: 'vtip' }); document.body.append(el); }
+      t.owner = owner || null;
+      tips.add(t);
       el.replaceChildren(content);
       const r = el.getBoundingClientRect();
       const left = x + 14 + r.width > innerWidth ? x - 14 - r.width : x + 14;
       const top = Math.min(innerHeight - r.height - 6, Math.max(6, y - r.height / 2));
       el.style.left = Math.max(6, left) + 'px'; el.style.top = top + 'px';
     },
-    hide() { el?.remove(); el = null; },
+    hide() { el?.remove(); el = null; t.owner = null; tips.delete(t); t.onhide?.(); },
+    onhide: null,
   };
+  return t;
+}
+
+// ---- touch-friendly refreshes ----
+// A view that redraws on a timer must not do it under the user's finger:
+// rebuilding a table throws a sideways-scrolled table back to its left edge
+// and stops a fling. userBusy says a finger is down or a scroll is under way.
+let touching = 0, lastScroll = 0;
+const setTouches = e => { touching = e.touches ? e.touches.length : 0; };
+document.addEventListener('touchstart', setTouches, { capture: true, passive: true });
+document.addEventListener('touchend', setTouches, { capture: true, passive: true });
+document.addEventListener('touchcancel', setTouches, { capture: true, passive: true });
+document.addEventListener('scroll', () => { if (userScroll()) lastScroll = Date.now(); }, { capture: true, passive: true });
+export function userBusy() { return touching > 0 || Date.now() - lastScroll < 700; }
+
+// whenIdle runs fn once the user is not touching or scrolling.
+export function whenIdle(fn) {
+  if (!userBusy()) { fn(); return; }
+  setTimeout(() => whenIdle(fn), 250);
+}
+
+// keepScroll runs render, which rebuilds el's content, and puts the
+// scrollable tables inside it (matched in order) back where they were, so a
+// refresh doesn't snap a table back. keepTop false keeps only the sideways
+// position, for redraws that change the rows (a new sort order starts at the
+// top).
+export function keepScroll(el, render, keepTop = true) {
+  const pos = [...el.querySelectorAll('.table-wrap')].map(b => [b.scrollLeft, b.scrollTop]);
+  render();
+  el.querySelectorAll('.table-wrap').forEach((b, i) => {
+    if (!pos[i]) return;
+    selfScrollUntil = performance.now() + 150;
+    b.scrollLeft = pos[i][0];
+    if (keepTop) b.scrollTop = pos[i][1];
+  });
+}
+
+// setTabs fills a tab strip with buttons (the selected one has class "on").
+// It keeps the strip where the user scrolled it, and when the selection
+// changes it scrolls the selected tab into view.
+export function setTabs(el, buttons) {
+  const x = el.scrollLeft;
+  el.replaceChildren(...buttons);
+  selfScrollUntil = performance.now() + 150;
+  el.scrollLeft = x;
+  const on = el.querySelector('.on');
+  const key = on ? String([...el.children].indexOf(on)) : '';
+  if (!on || el.dataset.on === key) return;
+  el.dataset.on = key;
+  requestAnimationFrame(() => {
+    const a = on.getBoundingClientRect(), b = el.getBoundingClientRect();
+    if (a.left < b.left || a.right > b.right) el.scrollLeft += a.left + a.width / 2 - (b.left + b.width / 2);
+  });
 }

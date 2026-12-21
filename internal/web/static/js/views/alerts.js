@@ -1,6 +1,6 @@
 // Alerts: raised alerts, all instances, transition log, definitions editor and silencing rules.
 
-import { h, api, qs, icon, fmtNum, fmtDuration, fmtTime, fmtAgo, statusPill, modal, toast, confirmDialog, debounce, localInput } from '../util.js';
+import { h, api, qs, icon, fmtNum, fmtDuration, fmtTime, fmtAgo, statusPill, modal, toast, confirmDialog, debounce, localInput, keepScroll, whenIdle, setTabs } from '../util.js';
 import { S, on, emit, can, VIEWER, MANAGER, scopeHosts } from '../state.js';
 import { VChart } from '../chart.js';
 import { askButton } from './ai.js';
@@ -18,7 +18,7 @@ export default function alertsView(root, params) {
   let drawer = null;
 
   function renderTabs() {
-    tabsEl.replaceChildren(...TABS.map(([k, label]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { location.hash = '#/alerts/' + k; } }, label,
+    setTabs(tabsEl, TABS.map(([k, label]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { location.hash = '#/alerts/' + k; } }, label,
       k === 'active' && (S.alertCounts.critical + S.alertCounts.warning) ? h('span', { class: 'count' }, S.alertCounts.critical + S.alertCounts.warning) : null)));
   }
 
@@ -39,7 +39,8 @@ export default function alertsView(root, params) {
     const box = h('div', { class: 'card' });
     el.append(h('div', { class: 'row mb' }, filter, which === 'all' ? statusSel : null, h('span', { class: 'grow' })), box);
     let data = [];
-    const draw = () => {
+    const draw = () => keepScroll(box, render);
+    const render = () => {
       const q = filter.value.trim().toLowerCase();
       const st = statusSel.value;
       const hosts = new Set(scopeHosts());
@@ -62,7 +63,7 @@ export default function alertsView(root, params) {
           h('td', { class: 'wide muted', title: a.summary }, a.error ? h('span', { style: { color: 'var(--critical-text)' } }, a.error) : a.summary)))))));
     };
     const load = async () => {
-      try { data = (await api('alerts?' + qs({ all: which === 'all' ? '1' : '' }))).alerts || []; draw(); }
+      try { data = (await api('alerts?' + qs({ all: which === 'all' ? '1' : '' }))).alerts || []; whenIdle(draw); }
       catch (e) { box.replaceChildren(h('div', { class: 'empty' }, e.message)); }
     };
     filter.oninput = debounce(draw, 120);
@@ -112,7 +113,8 @@ export default function alertsView(root, params) {
     const box = h('div', { class: 'card' });
     el.append(h('div', { class: 'row mb' }, filter), box);
     let data = [];
-    const draw = () => {
+    const draw = () => keepScroll(box, render);
+    const render = () => {
       const q = filter.value.trim().toLowerCase();
       const hosts = new Set(scopeHosts());
       const rows = data.filter(e => hosts.has(e.host) && (!q || (e.alert + ' ' + e.hostname + ' ' + e.chart + ' ' + e.status + ' ' + e.summary).toLowerCase().includes(q))).slice(0, 500);
@@ -130,7 +132,7 @@ export default function alertsView(root, params) {
             e.delay_until && e.delay_until > Date.now() / 1000 ? h('span', { class: 'faint', title: 'Waiting for the alert delay' }, 'delayed') : h('span', { class: 'faint' }, 'no'))))))));
     };
     const load = async () => {
-      try { data = (await api('alerts/log?limit=2000')) || []; data.sort((a, b) => b.when - a.when || b.id - a.id); draw(); }
+      try { data = (await api('alerts/log?limit=2000')) || []; data.sort((a, b) => b.when - a.when || b.id - a.id); whenIdle(draw); }
       catch (e) { box.replaceChildren(h('div', { class: 'empty' }, e.message)); }
     };
     filter.oninput = debounce(draw, 120);

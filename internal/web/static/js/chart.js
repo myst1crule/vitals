@@ -49,6 +49,18 @@ on('time', () => { for (const c of visible) c.update(true); for (const c of all)
 on('highlight', () => { for (const c of all) c.u && c.u.redraw(false); });
 on('theme', () => { for (const c of all) c.rebuild(); });
 
+// On a touch screen a tap leaves the cursor, its values and any cell tip on
+// the chart, because no mouseleave follows. A tap anywhere outside the plots
+// clears them, as moving the mouse away does.
+document.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse' || (e.target.closest && e.target.closest('.u-over'))) return;
+  tip.hide();
+  for (const c of all) {
+    c.hovering = false;
+    if (c.u && c.u.cursor.left >= 0) c.u.setCursor({ left: -10, top: -10 });
+  }
+}, true);
+
 function alpha(hex, a) {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex);
   if (!m) return hex;
@@ -489,7 +501,7 @@ export class VChart {
         h('span', { class: 'sw', style: { background: lv < 0 ? 'transparent' : this.heatColors[lv], border: '1px solid var(--border)', width: '10px', height: '10px', display: 'inline-block', borderRadius: '2px' } }),
         h('b', null, se.name)),
       h('div', null, v == null ? 'no data' : fmtNum(v / div) + ' ' + unit + (total > 0 && v != null ? ` · ${fmtNum(v / total * 100, 1)}% of this interval` : '')),
-      h('div', { class: 'faint' }, fmtTime(r.times[idx], true))));
+      h('div', { class: 'faint' }, fmtTime(r.times[idx], true))), u.over);
   }
 
   renderLegend() {

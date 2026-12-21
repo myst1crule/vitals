@@ -1,6 +1,6 @@
 // Settings: notification channels, push notifications, users, API tokens, audit log, plugins and collector jobs, agent status, account.
 
-import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce, clear } from '../util.js';
+import { h, api, icon, fmtTime, fmtAgo, fmtBytes, fmtDuration, fmtNum, modal, toast, confirmDialog, statusPill, debounce, clear, setTabs } from '../util.js';
 import { S, can, VIEWER, MANAGER, ADMIN, nodeName } from '../state.js';
 import { jsonForm } from '../jsonform.js';
 
@@ -23,7 +23,7 @@ export default function settingsView(root, params) {
   const body = h('div');
   root.append(h('div', { class: 'page-head' }, h('h1', null, 'Settings')), tabs, body);
   const show = () => {
-    tabs.replaceChildren(...avail.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', onclick: () => { location.hash = '#/settings/' + k; } }, l)));
+    setTabs(tabs, avail.map(([k, l]) => h('button', { class: k === tab ? 'on' : '', onclick: () => { location.hash = '#/settings/' + k; } }, l)));
     body.replaceChildren();
     ({ notifications, push: pushSettings, users, tokens, audit, plugins, ai: aiSettings, agent, account })[tab](body);
   };
@@ -694,7 +694,7 @@ function account(el) {
   el.append(h('div', { class: 'card panel', style: { maxWidth: '520px' } },
     h('h2', null, 'Signed in as ' + S.me.user), h('div', { class: 'muted mb' }, 'Role: ' + S.me.role),
     h('h3', null, 'Change password'),
-    h('div', { style: { display: 'grid', gap: '10px' } }, h('label', { class: 'field' }, 'Current password', old), h('label', { class: 'field' }, 'New password', nw), h('label', { class: 'field' }, 'Repeat new password', nw2), msg,
+    h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '10px' } }, h('label', { class: 'field' }, 'Current password', old), h('label', { class: 'field' }, 'New password', nw), h('label', { class: 'field' }, 'Repeat new password', nw2), msg,
       h('div', null, h('button', { class: 'btn primary', onclick: async () => {
         if (nw.value !== nw2.value) { msg.replaceChildren(h('div', { class: 'notice err' }, 'The new passwords differ.')); return; }
         try { await api('auth/password', { method: 'POST', body: { old: old.value, new: nw.value } }); msg.replaceChildren(h('div', { class: 'notice' }, 'Password changed.')); old.value = nw.value = nw2.value = ''; }
