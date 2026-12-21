@@ -1,7 +1,11 @@
-# Build the image from this checkout instead of pulling it, for example with
-# Netdata's collectors (the plugin pack):
+# Build the image from this checkout instead of pulling it:
 #
 #   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#
+# NETDATA_PLUGINS below builds Netdata's collectors into the image, for
+# machines that cannot download them at start (VITALS_NETDATA_PLUGINS in
+# compose.yaml does that). Their configuration is then in
+# /opt/vitals/netdata/etc/netdata.
 
 services:
   vitals:

@@ -55,14 +55,16 @@ var vitalsDirs = []string{"/etc/vitals/plugins.d", "/usr/libexec/vitals/plugins.
 
 // netdataDirs are the plugin directories of the usual Netdata installations:
 // distribution packages, the static build in /opt/netdata, builds from source,
-// the copy that packaging/netdata-plugins.sh installs, and the directory for
-// custom plugins.
+// the copy that packaging/netdata-plugins.sh installs, the copy the container
+// downloads into its data volume (VITALS_NETDATA_PLUGINS), and the directory
+// for custom plugins.
 var netdataDirs = []string{
 	"/usr/libexec/netdata/plugins.d",
 	"/usr/lib/netdata/plugins.d",
 	"/opt/netdata/usr/libexec/netdata/plugins.d",
 	"/usr/local/libexec/netdata/plugins.d",
 	"/opt/vitals/netdata/usr/libexec/netdata/plugins.d",
+	"/var/lib/vitals/netdata-plugins/usr/libexec/netdata/plugins.d",
 	"/etc/netdata/custom-plugins.d",
 	"/opt/netdata/etc/netdata/custom-plugins.d",
 }

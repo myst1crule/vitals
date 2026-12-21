@@ -31,16 +31,25 @@ services:
       # remove the line if you don't need the names.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - vitals-data:/var/lib/vitals
-      # Your own configuration, alerts and collector settings: create the file
-      # or directory, then uncomment its line. In Portainer, use full paths on
-      # the host, such as /opt/vitals/vitals.yaml.
+      # Your own configuration and alerts: create the file or directory, then
+      # uncomment its line. In Portainer, use full paths on the host, such as
+      # /opt/vitals/vitals.yaml.
       # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro      # start from packaging/docker/vitals.yaml
       # - ./health.d:/etc/vitals/health.d:ro
-      # - ./netdata:/opt/vitals/netdata/etc/netdata     # Netdata collector jobs (go.d/*.conf...)
 
     environment:
       # This node's name on the dashboard. Empty: the host's name.
       VITALS_HOSTNAME: ""
+      # Netdata's collectors (the plugin pack), downloaded from Netdata's
+      # releases into the data volume before Vitals starts: "go.d" (100+
+      # collectors for databases, web servers, queues, SNMP...), a list such
+      # as "go.d,python.d", or "all". The first start takes a minute or two
+      # longer. Set the collectors up in the dashboard, under Settings ->
+      # Plugins. Empty: Vitals' own collectors only.
+      VITALS_NETDATA_PLUGINS: ""
+      # The Netdata release to take them from, such as "v2.13.0". Empty: the
+      # latest, updated when the container starts after a new release.
+      VITALS_NETDATA_VERSION: ""
       # Stream to a parent: its address, such as "192.168.1.10:19990" (several
       # parents: space separated, in order of preference), and the key the
       # parent accepts. Empty: this node stands alone.

@@ -132,7 +132,9 @@ trap 'rm -rf "$work"' EXIT INT TERM
 
 fetch() { # url file
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 --progress-bar -o "$2" "$1"
+    # A progress bar only on a terminal; in container logs it is noise.
+    if [ -t 2 ]; then progress=--progress-bar; else progress=-sS; fi
+    curl -fL --retry 3 "$progress" -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
     wget -q --show-progress -O "$2" "$1"
   else

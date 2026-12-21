@@ -13,8 +13,10 @@
 #     -v /var/run/docker.sock:/var/run/docker.sock:ro \
 #     -v vitals-data:/var/lib/vitals \
 #     ghcr.io/myst1crule/vitals
-# Collector configuration for the plugins goes in /opt/vitals/netdata/etc/netdata
-# (mount a directory there). Children can stream to a parent with
+# VITALS_NETDATA_PLUGINS=go.d (or "all") makes the container download Netdata's
+# plugins into its data volume at start instead (packaging/docker/entrypoint.sh).
+# Collector configuration for plugins built in goes in
+# /opt/vitals/netdata/etc/netdata (mount a directory there). Children can stream to a parent with
 # VITALS_STREAM_DESTINATION and VITALS_STREAM_API_KEY. VITALS_NETDATA_API_LISTEN=:19999
 # serves Netdata's API on Netdata's port (publish it with -p 19999:19999
 # when not using --network=host).
@@ -44,13 +46,17 @@ FROM alpine:3.21
 LABEL org.opencontainers.image.title="Vitals" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 ARG NETDATA_PLUGINS=""
-# python.d.plugin needs python3; charts.d.plugin and ioping.plugin need bash.
-RUN apk add --no-cache ca-certificates tzdata && \
+# curl, GNU tar and find let the entrypoint download Netdata's plugins when
+# VITALS_NETDATA_PLUGINS is set. python.d.plugin needs python3; charts.d.plugin
+# and ioping.plugin need bash (the entrypoint adds them when those are chosen).
+RUN apk add --no-cache ca-certificates tzdata curl tar findutils && \
     case ",$NETDATA_PLUGINS," in *,all,* | *,python.d,*) apk add --no-cache python3 ;; esac && \
     case ",$NETDATA_PLUGINS," in *,all,* | *,charts.d,* | *,ioping,*) apk add --no-cache bash ;; esac
 COPY --from=build /out/vitals /usr/local/bin/vitals
 COPY --from=plugins /opt/vitals /opt/vitals
+COPY packaging/netdata-plugins.sh /usr/local/bin/netdata-plugins
+COPY packaging/docker/entrypoint.sh /usr/local/bin/vitals-entrypoint
 COPY packaging/docker/vitals.yaml /etc/vitals/vitals.yaml
 VOLUME /var/lib/vitals
 EXPOSE 19990
-ENTRYPOINT ["/usr/local/bin/vitals", "-config", "/etc/vitals/vitals.yaml"]
+ENTRYPOINT ["/usr/local/bin/vitals-entrypoint"]

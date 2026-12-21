@@ -80,9 +80,10 @@ services:
       - vitals-data:/var/lib/vitals
       # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro     # your own configuration
       # - ./health.d:/etc/vitals/health.d:ro           # your own alerts
-      # - ./netdata:/opt/vitals/netdata/etc/netdata    # Netdata collector jobs
     environment:
       VITALS_HOSTNAME: ""             # this node's name; empty: the host's name
+      VITALS_NETDATA_PLUGINS: ""      # Netdata's collectors to download: "go.d", "go.d,python.d", "all"
+      VITALS_NETDATA_VERSION: ""      # their Netdata release, such as "v2.13.0"; empty: the latest
       VITALS_STREAM_DESTINATION: ""   # a parent to stream to, such as "192.168.1.10:19990" (several: space separated)
       VITALS_STREAM_API_KEY: ""       # the key that parent accepts
       VITALS_NETDATA_API_LISTEN: ""   # ":19999" serves Netdata's API on Netdata's port
@@ -100,7 +101,9 @@ docker compose pull && docker compose up -d    # update
 
 **Portainer.** *Stacks → Add stack → Web editor*: paste `compose.yaml`, fill in any values, and deploy. To update, use *Update the stack* with *Re-pull image and redeploy* turned on. Portainer needs a standalone Docker environment, not Swarm, for the host network and process settings. Bind mounts need full paths on the host, such as `/opt/vitals/vitals.yaml:/etc/vitals/vitals.yaml:ro`.
 
-**Building it yourself**, for example with Netdata's collectors (the plugin pack), uses [`compose.build.yaml`](compose.build.yaml) on top, from a clone of this repository. Its `NETDATA_PLUGINS` value picks the collectors (`all`, or a list such as `go.d,python.d`):
+**Netdata's collectors** (the [plugin pack](#netdata-collectors)): set `VITALS_NETDATA_PLUGINS` to `go.d` (the 100+ collectors for databases, web servers, queues, SNMP...), a list such as `go.d,python.d`, or `all`. Before Vitals starts, the container downloads them from Netdata's releases into the data volume, which takes a minute or two the first time. Later starts reuse them and only download again when you change the list or Netdata publishes a new release (unless `VITALS_NETDATA_VERSION` pins one); without internet access the installed ones are kept. Set the collectors up in the dashboard under *Settings → Plugins*; their files are in `/var/lib/vitals/netdata-plugins/etc/netdata` in the volume. Emptying the variable removes the plugins and keeps that configuration.
+
+**Building the image yourself** uses [`compose.build.yaml`](compose.build.yaml) on top, from a clone of this repository. Its `NETDATA_PLUGINS` value builds Netdata's collectors into the image, for machines that cannot download them at start:
 
 ```sh
 docker compose -f compose.yaml -f compose.build.yaml up -d --build
@@ -196,7 +199,7 @@ Each node is taken from one connection at a time: its own, when it is connected 
 
 ### Netdata's alerts
 
-Vitals reads the alert files of a Netdata installation, in Netdata's format, at startup and whenever alerts change: the stock ones in `/usr/lib/netdata/conf.d/health.d` and your edits in `/etc/netdata/health.d` (a file there replaces the stock file of the same name, as in Netdata). `netdata.conf`'s `[health]` keys `enabled`, `enable stock health configuration` and `enabled alarms` are honoured. The installation is found automatically, including the one `packaging/netdata-plugins.sh` unpacks into `/opt/vitals/netdata`; set `health.netdata_stock_dir` / `netdata_user_dir` to point elsewhere, or `health.netdata_alerts: no` to turn this off. Nothing from Netdata is copied into Vitals.
+Vitals reads the alert files of a Netdata installation, in Netdata's format, at startup and whenever alerts change: the stock ones in `/usr/lib/netdata/conf.d/health.d` and your edits in `/etc/netdata/health.d` (a file there replaces the stock file of the same name, as in Netdata). `netdata.conf`'s `[health]` keys `enabled`, `enable stock health configuration` and `enabled alarms` are honoured. The installation is found automatically, including the one `packaging/netdata-plugins.sh` unpacks into `/opt/vitals/netdata` and the one the container downloads into `/var/lib/vitals/netdata-plugins`; set `health.netdata_stock_dir` / `netdata_user_dir` to point elsewhere, or `health.netdata_alerts: no` to turn this off. Nothing from Netdata is copied into Vitals.
 
 They bind to Vitals' own charts (CPU, load, RAM, swap, disks, network interfaces, TCP/UDP, softnet, entropy, file descriptors, processes, conntrack, anomaly rate...) and to the charts of the Netdata collectors Vitals runs, the same way they do in Netdata. Where a Netdata alert covers a chart, Vitals' own stock alert for it steps aside. In *Alerts → Configuration* the source filter and the *Only in use* switch show which definitions are bound and to how many charts.
 
@@ -384,7 +387,7 @@ sudo ./packaging/netdata-plugins.sh --only go.d,python.d # just these (or: sudo 
 sudo ./packaging/netdata-plugins.sh                      # all of them; add a version to pin one, e.g. v2.13.0
 ```
 
-This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, the published image has no Netdata plugins; build your own with them: set `NETDATA_PLUGINS` to `go.d` (or `all`) in [`compose.build.yaml`](compose.build.yaml) and run `docker compose -f compose.yaml -f compose.build.yaml up -d --build` (see [Docker](#docker)), or `docker build --build-arg NETDATA_PLUGINS=go.d .`. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
+This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, set `VITALS_NETDATA_PLUGINS` in [`compose.yaml`](compose.yaml) to `go.d` (or `all`) and the container does this at start, into its data volume (see [Docker](#docker)); to build them into the image instead, set `NETDATA_PLUGINS` in [`compose.build.yaml`](compose.build.yaml) or run `docker build --build-arg NETDATA_PLUGINS=go.d .`. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
 
 | Plugin | What it collects | Size |
 |---|---|---|
@@ -409,7 +412,7 @@ This downloads Netdata's official static build from Netdata's GitHub releases, c
 
 Every install also keeps Netdata's stock alerts and shared configuration (about 2 MB). All of them together come to about 770 MB; `go.d` alone, the one most people want, is about 225 MB.
 
-**Configuring collectors.** Exactly as for Netdata: `go.d/*.conf`, `python.d/*.conf`, `charts.d/*.conf` in the Netdata configuration directory (`/etc/netdata`, `/opt/netdata/etc/netdata`, or `/opt/vitals/netdata/etc/netdata`). `[plugins]` and `[plugin:NAME]` in `netdata.conf` are honoured; the `plugins:` section of `vitals.yaml` overrides them (enable or disable a plugin, its frequency, extra arguments).
+**Configuring collectors.** Exactly as for Netdata: `go.d/*.conf`, `python.d/*.conf`, `charts.d/*.conf` in the Netdata configuration directory (`/etc/netdata`, `/opt/netdata/etc/netdata`, `/opt/vitals/netdata/etc/netdata`, or in the container `/var/lib/vitals/netdata-plugins/etc/netdata`). `[plugins]` and `[plugin:NAME]` in `netdata.conf` are honoured; the `plugins:` section of `vitals.yaml` overrides them (enable or disable a plugin, its frequency, extra arguments).
 
 **What works:**
 
