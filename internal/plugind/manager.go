@@ -1145,12 +1145,18 @@ func (m *Manager) Configs() []ConfigEntity {
 }
 
 // configCreated registers an entity and, like Netdata, immediately tells the
-// plugin to enable or disable it according to the user's last choice.
+// plugin to enable or disable it according to the user's last choice. Only
+// jobs and single configurations are told: a module template is not something
+// a plugin runs (go.d answers "invalid config ID format"), and turning one off
+// turns off its jobs instead.
 func (m *Manager) configCreated(s *session, c *ConfigEntity) {
 	m.mu.Lock()
 	enabled, chosen := m.intent[c.ID]
 	if !chosen {
 		enabled = c.Status != "disabled"
+	}
+	if enabled && c.Type == "job" && m.templateOffLocked(c.ID) {
+		enabled = false
 	}
 	c.Enabled = enabled
 	c.sess = s
@@ -1177,7 +1183,7 @@ func (m *Manager) configCreated(s *session, c *ConfigEntity) {
 			}()
 		}
 	}
-	if !c.supports("enable") && !c.supports("disable") {
+	if c.Type == "template" || !c.supports("enable") && !c.supports("disable") {
 		return
 	}
 	cmd := "enable"
@@ -1255,6 +1261,17 @@ func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string, extr
 	if !supported {
 		return nil, fmt.Errorf("%s does not support %q", id, cmd)
 	}
+	if cc.Type == "template" && (cmd == "enable" || cmd == "disable" || cmd == "restart") {
+		return m.templateCommand(cc, cmd, who)
+	}
+	if cmd == "enable" && cc.Type == "job" {
+		m.mu.Lock()
+		off := m.templateOffLocked(id)
+		m.mu.Unlock()
+		if off {
+			return nil, fmt.Errorf("its module %s is disabled: enable the module first", lastPart(templateOf(id)))
+		}
+	}
 	line := "config " + id + " " + cmd
 	name := ""
 	if len(extra) > 0 {
@@ -1314,6 +1331,88 @@ func (m *Manager) ConfigCommand(id, cmd string, payload []byte, who string, extr
 		m.saveIntent()
 	}
 	return r, nil
+}
+
+// templateOffLocked reports whether the user turned off the module template
+// a job belongs to. m.mu must be held.
+func (m *Manager) templateOffLocked(jobID string) bool {
+	tpl := templateOf(jobID)
+	if t := m.configs[tpl]; t == nil || t.Type != "template" {
+		return false
+	}
+	on, chosen := m.intent[tpl]
+	return chosen && !on
+}
+
+// templateCommand runs enable, disable or restart on a module template the
+// way Netdata does: the plugin is not asked about the template itself; the
+// choice is remembered and applied to each of the module's jobs. Enabling
+// the module leaves the jobs the user disabled one by one disabled.
+func (m *Manager) templateCommand(tpl ConfigEntity, cmd, who string) (*Result, error) {
+	type target struct {
+		id   string
+		cmd  string
+		sess *session
+	}
+	var jobs []target
+	m.mu.Lock()
+	if cmd != "restart" {
+		m.intent[tpl.ID] = cmd == "enable"
+		if cur := m.configs[tpl.ID]; cur != nil {
+			cur.Enabled = cmd == "enable"
+			cur.Updated = time.Now().Unix()
+		}
+	}
+	for id, c := range m.configs {
+		if c.Type != "job" || c.Status == "orphan" || templateOf(id) != tpl.ID {
+			continue
+		}
+		send := cmd
+		if on, chosen := m.intent[id]; cmd == "enable" && chosen && !on {
+			send = "disable"
+		}
+		if cmd == "restart" && !c.Enabled {
+			continue
+		}
+		if !c.supports(send) && !(send == "enable" || send == "disable") {
+			continue
+		}
+		jobs = append(jobs, target{id, send, c.sess})
+	}
+	m.mu.Unlock()
+	if cmd != "restart" {
+		m.saveIntent()
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].id < jobs[j].id })
+	var failed []string
+	for _, j := range jobs {
+		r, err := m.invoke(j.sess, "config "+j.id+" "+j.cmd, nil, "", accessAll, who, 2*time.Minute)
+		if err == nil && (r.Code < 200 || r.Code >= 300) {
+			err = errors.New(responseMessage(r))
+		}
+		m.mu.Lock()
+		if cur := m.configs[j.id]; cur != nil {
+			if err != nil {
+				cur.Message = err.Error()
+			} else if j.cmd != "restart" {
+				cur.Enabled = j.cmd == "enable"
+				cur.Message = ""
+				if j.cmd == "disable" {
+					cur.Status = "disabled"
+				}
+			}
+		}
+		m.mu.Unlock()
+		if err != nil {
+			failed = append(failed, lastPart(j.id)+": "+err.Error())
+		}
+	}
+	msg := fmt.Sprintf("applied to %d job(s) of %s", len(jobs), lastPart(tpl.ID))
+	if len(failed) > 0 {
+		msg += "; failed for " + strings.Join(failed, "; ")
+	}
+	body, _ := json.Marshal(map[string]any{"status": 200, "message": msg})
+	return &Result{Code: 200, ContentType: "application/json", Body: body}, nil
 }
 
 func (m *Manager) configEntity(id string) (ConfigEntity, bool) {

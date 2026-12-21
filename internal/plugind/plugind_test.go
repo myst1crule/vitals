@@ -439,15 +439,12 @@ FUNCTION GLOBAL "secret" 10 "Admin stuff" "" "admin" 100 0`)
 
 func TestDynCfgEnable(t *testing.T) {
 	h := newHarness(t)
+	// a module template is not enabled (go.d rejects that): the first command
+	// the plugin gets is for the job
 	h.feed(`CONFIG go.d:collector:nginx create accepted template /collectors/jobs internal internal 'schema|add|enable|disable|test|userconfig' 0x0000 0x0000`)
-	w := h.readCall()
-	if w[0] != "FUNCTION" || w[3] != "config go.d:collector:nginx enable" {
-		t.Fatalf("template enable: %q", w)
-	}
-	h.feed("FUNCTION_RESULT_BEGIN " + w[1] + " 200 application/json 0\n{\"status\":200}\nFUNCTION_RESULT_END")
 	h.feed(`CONFIG go.d:collector:nginx:local create accepted job /collectors/jobs stock 'type=stock,module=nginx,job=local' 'schema get enable disable update restart test userconfig' 0x0000 0x0000`)
-	w = h.readCall()
-	if w[3] != "config go.d:collector:nginx:local enable" || w[4] != "0x7ff" {
+	w := h.readCall()
+	if w[0] != "FUNCTION" || w[3] != "config go.d:collector:nginx:local enable" || w[4] != "0x7ff" {
 		t.Fatalf("job enable: %q", w)
 	}
 	h.feed("FUNCTION_RESULT_BEGIN " + w[1] + " 202 application/json 0\n{\"status\":202,\"message\":\"\"}\nFUNCTION_RESULT_END\nCONFIG go.d:collector:nginx:local status running")
@@ -487,6 +484,81 @@ func TestDynCfgEnable(t *testing.T) {
 	}
 	if _, err := h.m.ConfigCommand("go.d:collector:nginx:local", "add", nil, "role=admin"); err == nil {
 		t.Fatal("an unsupported command was accepted")
+	}
+}
+
+func TestDynCfgModuleToggle(t *testing.T) {
+	h := newHarness(t)
+	tpl := "go.d:collector:nginx"
+	job := func(name string) {
+		h.feed(`CONFIG ` + tpl + `:` + name + ` create accepted job /collectors/jobs stock 'type=stock' 'schema get enable disable update restart test userconfig' 0x0000 0x0000`)
+	}
+	h.feed(`CONFIG ` + tpl + ` create accepted template /collectors/jobs internal internal 'schema add enable disable test userconfig' 0x0000 0x0000`)
+	job("a")
+	job("b")
+	for i := 0; i < 2; i++ {
+		w := h.readCall()
+		if !strings.HasSuffix(w[3], " enable") {
+			t.Fatalf("startup: %q", w)
+		}
+		h.reply(w[1], 202)
+	}
+	type out struct {
+		r   *Result
+		err error
+	}
+	// run starts a command; answer replies to what it sends to the plugin
+	run := func(id, cmd string) chan out {
+		ch := make(chan out, 1)
+		go func() { r, err := h.m.ConfigCommand(id, cmd, nil, "role=admin"); ch <- out{r, err} }()
+		return ch
+	}
+	answer := func(want ...string) {
+		t.Helper()
+		var got []string
+		for range want {
+			w := h.readCall()
+			got = append(got, w[3])
+			h.reply(w[1], 200)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("sent %q, want %q", got, want)
+		}
+	}
+
+	// the user turns job b off by itself, then the whole module off
+	ch := run(tpl+":b", "disable")
+	answer("config " + tpl + ":b disable")
+	if o := <-ch; o.err != nil {
+		t.Fatal(o.err)
+	}
+	ch = run(tpl, "disable")
+	answer("config "+tpl+":a disable", "config "+tpl+":b disable")
+	if o := <-ch; o.err != nil || o.r.Code != 200 || !strings.Contains(responseMessage(o.r), "2 job(s)") {
+		t.Fatalf("module disable: %+v", o)
+	}
+	for _, c := range h.m.Configs() {
+		if c.Enabled {
+			t.Fatalf("%s still enabled", c.ID)
+		}
+	}
+	if o := <-run(tpl+":a", "enable"); o.err == nil || !strings.Contains(o.err.Error(), "module nginx is disabled") {
+		t.Fatalf("a job of a disabled module was enabled: %+v", o)
+	}
+	// a job announced again (the plugin restarted) stays off with its module
+	job("a")
+	answer("config " + tpl + ":a disable")
+
+	// turning the module back on leaves b, which the user turned off, off
+	ch = run(tpl, "enable")
+	answer("config "+tpl+":a enable", "config "+tpl+":b disable")
+	if o := <-ch; o.err != nil {
+		t.Fatal(o.err)
+	}
+	for _, c := range h.m.Configs() {
+		if want := c.ID != tpl+":b"; c.Enabled != want {
+			t.Fatalf("%s enabled %v", c.ID, c.Enabled)
+		}
 	}
 }
 
@@ -623,8 +695,6 @@ func TestDynCfgAddUpdateRestore(t *testing.T) {
 	h := newHarness(t)
 	tpl := "go.d:collector:nginx"
 	h.feed(`CONFIG ` + tpl + ` create accepted template /collectors/jobs internal internal 'schema|add|enable|disable|test|userconfig' 0x0000 0x0000`)
-	w := h.readCall()
-	h.reply(w[1], 200)
 
 	// add a job: the name goes with the command, the configuration as payload
 	done := make(chan error, 1)
@@ -676,22 +746,11 @@ func TestDynCfgAddUpdateRestore(t *testing.T) {
 	// the plugin restarts: it announces its module and its file jobs again
 	h.feed("CONFIG " + tpl + ":web2 delete\nCONFIG " + tpl + ":local delete")
 	h.feed(`CONFIG ` + tpl + ` create accepted template /collectors/jobs internal internal 'schema|add|enable|disable|test|userconfig' 0x0000 0x0000`)
-	var restored, enabled bool
-	for i := 0; i < 2; i++ {
-		w, p = h.readAny()
-		switch {
-		case w[0] == "FUNCTION_PAYLOAD" && w[3] == "config "+tpl+" add web2" && strings.Contains(p, "10.0.0.2"):
-			restored = true
-		case w[3] == "config "+tpl+" enable":
-			enabled = true
-		default:
-			t.Fatalf("unexpected after restart: %q", w)
-		}
-		h.reply(w[1], 200)
+	w, p = h.readAny()
+	if w[0] != "FUNCTION_PAYLOAD" || w[3] != "config "+tpl+" add web2" || !strings.Contains(p, "10.0.0.2") {
+		t.Fatalf("not restored after restart: %q %q", w, p)
 	}
-	if !restored || !enabled {
-		t.Fatalf("restored %v enabled %v", restored, enabled)
-	}
+	h.reply(w[1], 200)
 	h.feed(`CONFIG ` + tpl + `:local create accepted job /collectors/jobs stock 'type=stock' 'schema get enable disable update restart test userconfig' 0x0000 0x0000`)
 	w, p = h.readAny()
 	if w[3] != "config "+tpl+":local update" || !strings.Contains(p, "8080") {

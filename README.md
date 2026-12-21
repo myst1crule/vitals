@@ -370,7 +370,7 @@ Set `ai.mcp.enabled: false` to turn the endpoint off.
 
 ## Collecting more
 
-- **Built in**: `/proc` and `/sys` (CPU, interrupts, memory, PSI, disks, filesystems, network, TCP/UDP, sockets, softnet, conntrack, entropy, ZFS ARC), applications and users, cgroups (Docker, Podman, Kubernetes/CRI, LXC, systemd services), hardware sensors and batteries.
+- **Built in**: `/proc` and `/sys` (CPU, interrupts, memory, PSI, disks, filesystems, network, TCP/UDP, sockets, softnet, conntrack, entropy, ZFS ARC), applications and users, cgroups v2 and v1 (Docker, Podman, Kubernetes/CRI, LXC, systemd services), hardware sensors and batteries.
 - **Service collectors** (auto-detected on localhost, or configured): nginx, Apache, Redis, Memcached, HTTP checks, TCP port checks, TLS certificate expiry, DNS queries.
 - **Prometheus**: scrape any `/metrics` endpoint; counters become rates, each metric family becomes a chart, and each histogram a heatmap of its buckets.
 - **External plugins**: Netdata's collectors, and any executable named `*.plugin` that speaks Netdata's plugins.d text protocol on stdout. See [`examples/plugins/example.plugin`](examples/plugins/example.plugin) and the next section.

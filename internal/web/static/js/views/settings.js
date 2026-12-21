@@ -610,7 +610,7 @@ async function plugins(el) {
         h('span', { class: 'grow' }), filter, stateSel, h('label', { class: 'check' }, tplChk, 'Show modules'),
         admin && all.some(j => j.type === 'template' && (j.commands || []).includes('add')) ? h('button', { class: 'btn primary sm', onclick: pickModule }, icon('plus'), 'Add job') : null),
       h('p', { class: 'muted', style: { marginTop: 0 } }, 'Jobs that plugins announce through dynamic configuration (go.d, ipmi, scripts.d and others). ',
-        'Every job is enabled when its plugin announces it, as Netdata does; disabling one here is remembered across restarts.'),
+        'Every job is enabled when its plugin announces it, as Netdata does; disabling one here is remembered across restarts. Disabling a module disables all of its jobs.'),
       all.length ? (rows.length ? table(['Job', 'Module', 'Status', 'Source', ''], rows.map(j => h('tr', null,
         h('td', null, h('b', null, j.type === 'template' ? module(j) + ' (module)' : short(j.id)), h('div', { class: 'faint mono', style: { fontSize: '11px' } }, j.id)),
         h('td', null, module(j), h('div', { class: 'faint', style: { fontSize: '11.5px' } }, j.plugin + '.plugin')),

@@ -17,9 +17,11 @@ import (
 	"vitals/internal/model"
 )
 
-// Cgroups collects per-container and per-systemd-service resource usage (cgroup v2).
+// Cgroups collects per-container and per-systemd-service resource usage, from
+// cgroup v2 or, on older hosts, cgroup v1 (including the "hybrid" layout).
 type Cgroups struct {
 	root    string
+	v1      *cgroupV1 // nil on cgroup v2
 	charts  map[string]*model.ChartDef
 	docker  *dockerClient
 	every   time.Duration
@@ -35,10 +37,60 @@ func (c *Cgroups) Name() string { return "cgroups" }
 func (c *Cgroups) Every() time.Duration { return time.Second }
 
 func (c *Cgroups) Init() error {
-	if !exists(filepath.Join(c.root, "cgroup.controllers")) {
-		return fmt.Errorf("cgroup v2 unified hierarchy not found at %s", c.root)
+	if exists(filepath.Join(c.root, "cgroup.controllers")) {
+		return nil // cgroup v2
 	}
-	return nil
+	if v1 := findCgroupV1(c.root); v1 != nil {
+		c.v1 = v1
+		return nil
+	}
+	if !exists(c.root) {
+		return fmt.Errorf("%s not found (in a container, mount the host's /sys)", c.root)
+	}
+	return fmt.Errorf("no cgroup v2 hierarchy or cgroup v1 cpuacct/memory controllers found at %s", c.root)
+}
+
+// cgroupV1 holds where each cgroup v1 controller is mounted. The same cgroup
+// has the same relative path in each of them.
+type cgroupV1 struct {
+	cpuacct, cpu, memory, blkio, pids string
+}
+
+func findCgroupV1(root string) *cgroupV1 {
+	pick := func(names ...string) string {
+		for _, n := range names {
+			p := filepath.Join(root, n)
+			if st, err := os.Stat(p); err == nil && st.IsDir() && exists(filepath.Join(p, "cgroup.procs")) {
+				if real, err := filepath.EvalSymlinks(p); err == nil {
+					return real // cpuacct is often a link to cpu,cpuacct, and walks do not follow links
+				}
+				return p
+			}
+		}
+		return ""
+	}
+	v := &cgroupV1{
+		cpuacct: pick("cpuacct", "cpu,cpuacct", "cpuacct,cpu"),
+		cpu:     pick("cpu", "cpu,cpuacct", "cpuacct,cpu"),
+		memory:  pick("memory"),
+		blkio:   pick("blkio"),
+		pids:    pick("pids"),
+	}
+	if v.cpuacct == "" && v.memory == "" {
+		return nil
+	}
+	return v
+}
+
+// walkRoot is the hierarchy that is searched for containers and services.
+func (c *Cgroups) walkRoot() string {
+	if c.v1 == nil {
+		return c.root
+	}
+	if c.v1.cpuacct != "" {
+		return c.v1.cpuacct
+	}
+	return c.v1.memory
 }
 
 type cgroupKind int
@@ -49,7 +101,7 @@ const (
 )
 
 type cgroupInfo struct {
-	path  string
+	rel   string // path below the hierarchy root
 	name  string
 	kind  cgroupKind
 	ctype string // docker, podman, lxc, kubernetes, vm
@@ -86,11 +138,12 @@ var (
 
 func (c *Cgroups) discover() []cgroupInfo {
 	var out []cgroupInfo
-	filepath.WalkDir(c.root, func(p string, d os.DirEntry, err error) error {
+	root := c.walkRoot()
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
 		}
-		rel, _ := filepath.Rel(c.root, p)
+		rel, _ := filepath.Rel(root, p)
 		if rel == "." {
 			return nil
 		}
@@ -102,28 +155,28 @@ func (c *Cgroups) discover() []cgroupInfo {
 		switch {
 		case reDocker.MatchString(base):
 			id := reDocker.FindStringSubmatch(base)[1]
-			out = append(out, cgroupInfo{path: p, name: id, kind: cgContainer, ctype: "docker"})
+			out = append(out, cgroupInfo{rel: rel, name: id, kind: cgContainer, ctype: "docker"})
 			return filepath.SkipDir
 		case parent == "docker" && reHexID.MatchString(base):
-			out = append(out, cgroupInfo{path: p, name: base, kind: cgContainer, ctype: "docker"})
+			out = append(out, cgroupInfo{rel: rel, name: base, kind: cgContainer, ctype: "docker"})
 			return filepath.SkipDir
 		case rePodman.MatchString(base):
 			id := rePodman.FindStringSubmatch(base)[1]
-			out = append(out, cgroupInfo{path: p, name: id[:12], kind: cgContainer, ctype: "podman"})
+			out = append(out, cgroupInfo{rel: rel, name: id[:12], kind: cgContainer, ctype: "podman"})
 			return filepath.SkipDir
 		case reCri.MatchString(base):
 			id := reCri.FindStringSubmatch(base)[1]
-			out = append(out, cgroupInfo{path: p, name: id[:12], kind: cgContainer, ctype: "kubernetes", pod: podUID(parent), qos: podQoS(rel)})
+			out = append(out, cgroupInfo{rel: rel, name: id[:12], kind: cgContainer, ctype: "kubernetes", pod: podUID(parent), qos: podQoS(rel)})
 			return filepath.SkipDir
 		case strings.HasPrefix(base, "lxc.payload."):
-			out = append(out, cgroupInfo{path: p, name: strings.TrimPrefix(base, "lxc.payload."), kind: cgContainer, ctype: "lxc"})
+			out = append(out, cgroupInfo{rel: rel, name: strings.TrimPrefix(base, "lxc.payload."), kind: cgContainer, ctype: "lxc"})
 			return filepath.SkipDir
 		case parent == "machine.slice" && strings.HasSuffix(base, ".scope"):
 			n := strings.TrimSuffix(strings.TrimPrefix(base, "machine-"), ".scope")
-			out = append(out, cgroupInfo{path: p, name: strings.ReplaceAll(n, `\x2d`, "-"), kind: cgContainer, ctype: "vm"})
+			out = append(out, cgroupInfo{rel: rel, name: strings.ReplaceAll(n, `\x2d`, "-"), kind: cgContainer, ctype: "vm"})
 			return filepath.SkipDir
 		case parent == "system.slice" && strings.HasSuffix(base, ".service"):
-			out = append(out, cgroupInfo{path: p, name: strings.TrimSuffix(base, ".service"), kind: cgService})
+			out = append(out, cgroupInfo{rel: rel, name: strings.TrimSuffix(base, ".service"), kind: cgService})
 			return filepath.SkipDir
 		}
 		return nil
@@ -143,7 +196,8 @@ func readKVFile(path string) map[string]float64 {
 }
 
 type cgStats struct {
-	cpuUser, cpuSys, throttled, throttledUs float64
+	v1                                      bool
+	cpuUser, cpuSys, throttled, throttledUs float64 // CPU in microseconds
 	periods                                 float64
 	cpuLimit                                float64 // cores allowed by cpu.max, 0 when unlimited
 	mem, memMax, anon, file, kernel, swap   float64
@@ -153,6 +207,9 @@ type cgStats struct {
 	pids                                    float64
 	pressure                                map[string]float64 // "cpu_some" -> avg10
 	ok                                      bool
+	// cgroup v1 memory breakdown
+	cache, rss, rssHuge, mappedFile, swapStat float64
+	hasSwap                                   bool
 }
 
 func readCgroup(p string) cgStats {
@@ -179,13 +236,15 @@ func readCgroup(p string) cgStats {
 			}
 		}
 	}
+	ms := readKVFile(filepath.Join(p, "memory.stat"))
 	if v, ok := readInt(filepath.Join(p, "memory.current")); ok {
-		s.mem = float64(v)
+		// like Netdata and docker stats, file cache the kernel can drop
+		// right away does not count as used
+		s.mem = max(float64(v)-ms["inactive_file"], 0)
 	}
 	if mx := readString(filepath.Join(p, "memory.max")); mx != "" && mx != "max" {
 		s.memMax = pf(mx)
 	}
-	ms := readKVFile(filepath.Join(p, "memory.stat"))
 	s.anon, s.file, s.kernel = ms["anon"], ms["file"], ms["kernel"]+ms["slab"]
 	s.kstack, s.slab, s.sock, s.anonThp, s.shmem = ms["kernel_stack"], ms["slab"], ms["sock"], ms["anon_thp"], ms["shmem"]
 	s.dirty, s.writeback, s.pgfault, s.pgmajfault = ms["file_dirty"], ms["file_writeback"], ms["pgfault"], ms["pgmajfault"]
@@ -213,6 +272,102 @@ func readCgroup(p string) cgStats {
 	return s
 }
 
+// readCgroupV1 reads one cgroup from the cgroup v1 controllers.
+func readCgroupV1(v *cgroupV1, rel string) cgStats {
+	s := cgStats{v1: true, pressure: map[string]float64{}}
+	if v.cpuacct != "" {
+		p := filepath.Join(v.cpuacct, rel)
+		u, ok1 := readInt(filepath.Join(p, "cpuacct.usage_user"))
+		k, ok2 := readInt(filepath.Join(p, "cpuacct.usage_sys"))
+		if ok1 && ok2 { // nanoseconds
+			s.cpuUser, s.cpuSys, s.ok = float64(u)/1000, float64(k)/1000, true
+		} else if st := readKVFile(filepath.Join(p, "cpuacct.stat")); len(st) > 0 { // USER_HZ ticks
+			s.cpuUser, s.cpuSys, s.ok = st["user"]*1e6/100, st["system"]*1e6/100, true
+		}
+	}
+	if v.cpu != "" {
+		p := filepath.Join(v.cpu, rel)
+		cs := readKVFile(filepath.Join(p, "cpu.stat"))
+		s.throttled, s.throttledUs, s.periods = cs["nr_throttled"], cs["throttled_time"]/1000, cs["nr_periods"]
+		q, ok1 := readInt(filepath.Join(p, "cpu.cfs_quota_us"))
+		per, ok2 := readInt(filepath.Join(p, "cpu.cfs_period_us"))
+		if ok1 && ok2 && q > 0 && per > 0 {
+			s.cpuLimit = float64(q) / float64(per)
+		}
+	}
+	if v.memory != "" {
+		p := filepath.Join(v.memory, rel)
+		if usage, ok := readInt(filepath.Join(p, "memory.usage_in_bytes")); ok {
+			s.ok = true
+			ms := readKVFile(filepath.Join(p, "memory.stat"))
+			s.mem = max(float64(usage)-ms["total_inactive_file"], 0)
+			if lim, ok := readInt(filepath.Join(p, "memory.limit_in_bytes")); ok && lim > 0 && lim < 1<<60 {
+				s.memMax = float64(lim) // larger values mean no limit
+			}
+			if sw, ok := readInt(filepath.Join(p, "memory.memsw.usage_in_bytes")); ok {
+				s.swap = max(float64(sw-usage), 0)
+			}
+			s.cache, s.rssHuge, s.mappedFile = ms["total_cache"], ms["total_rss_huge"], ms["total_mapped_file"]
+			s.rss = max(ms["total_rss"]-ms["total_rss_huge"], 0)
+			s.swapStat, s.hasSwap = ms["total_swap"]
+			s.dirty, s.writeback = ms["total_dirty"], ms["total_writeback"]
+			s.pgfault, s.pgmajfault = ms["total_pgfault"], ms["total_pgmajfault"]
+		}
+	}
+	if v.blkio != "" {
+		p := filepath.Join(v.blkio, rel)
+		// the throttle files count I/O with any disk scheduler; the others
+		// only exist with CFQ (kernels before 5.0)
+		for _, f := range []string{"throttle.io_service_bytes_recursive", "throttle.io_service_bytes", "io_service_bytes_recursive", "io_service_bytes"} {
+			if r, w, ok := readBlkio(filepath.Join(p, "blkio."+f)); ok {
+				s.rbytes, s.wbytes = r, w
+				break
+			}
+		}
+		for _, f := range []string{"throttle.io_serviced_recursive", "throttle.io_serviced", "io_serviced_recursive", "io_serviced"} {
+			if r, w, ok := readBlkio(filepath.Join(p, "blkio."+f)); ok {
+				s.rios, s.wios = r, w
+				break
+			}
+		}
+	}
+	if v.pids != "" {
+		if n, ok := readInt(filepath.Join(v.pids, rel, "pids.current")); ok {
+			s.pids = float64(n)
+		}
+	}
+	return s
+}
+
+// readBlkio sums the Read and Write lines ("8:0 Read 1234") of a cgroup v1
+// blkio file.
+func readBlkio(path string) (r, w float64, ok bool) {
+	lines, err := readLines(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, l := range lines {
+		f := strings.Fields(l)
+		if len(f) != 3 {
+			continue
+		}
+		switch f[1] {
+		case "Read":
+			r += pf(f[2])
+		case "Write":
+			w += pf(f[2])
+		}
+	}
+	return r, w, true
+}
+
+func (c *Cgroups) read(rel string) cgStats {
+	if c.v1 != nil {
+		return readCgroupV1(c.v1, rel)
+	}
+	return readCgroup(filepath.Join(c.root, rel))
+}
+
 func (c *Cgroups) Collect(b *Batch) error {
 	groups := c.discover()
 	var names map[string]dockerContainer
@@ -229,7 +384,7 @@ func (c *Cgroups) Collect(b *Batch) error {
 	}
 	svc := map[string]cgStats{}
 	for _, g := range groups {
-		st := readCgroup(g.path)
+		st := c.read(g.rel)
 		if !st.ok {
 			continue
 		}
@@ -305,8 +460,17 @@ func (c *Cgroups) emitContainer(b *Batch, prefix, sid, name string, labels map[s
 		map[string]float64{"throttled": st.throttled, "unthrottled": st.periods - st.throttled})
 	b.Emit(mk("throttled_duration", "CPU throttled time duration", "ms", "line", 3, dims(model.AlgIncremental, 1, 1000, "duration")),
 		map[string]float64{"duration": st.throttledUs})
-	b.Emit(mk("mem", "Memory usage", "MiB", "stacked", 4, dims(model.AlgAbsolute, 1, 1<<20, "anon", "kernel_stack", "slab", "sock", "anon_thp", "file")),
-		map[string]float64{"anon": st.anon, "kernel_stack": st.kstack, "slab": st.slab, "sock": st.sock, "anon_thp": st.anonThp, "file": st.file})
+	if st.v1 {
+		ids := []string{"cache", "rss", "rss_huge", "mapped_file"}
+		if st.hasSwap {
+			ids = []string{"cache", "rss", "swap", "rss_huge", "mapped_file"}
+		}
+		b.Emit(mk("mem", "Memory usage", "MiB", "stacked", 4, dims(model.AlgAbsolute, 1, 1<<20, ids...)),
+			map[string]float64{"cache": st.cache, "rss": st.rss, "swap": st.swapStat, "rss_huge": st.rssHuge, "mapped_file": st.mappedFile})
+	} else {
+		b.Emit(mk("mem", "Memory usage", "MiB", "stacked", 4, dims(model.AlgAbsolute, 1, 1<<20, "anon", "kernel_stack", "slab", "sock", "anon_thp", "file")),
+			map[string]float64{"anon": st.anon, "kernel_stack": st.kstack, "slab": st.slab, "sock": st.sock, "anon_thp": st.anonThp, "file": st.file})
+	}
 	uc := b.Emit(mk("mem_usage", "Used memory", "MiB", "stacked", 5, dims(model.AlgAbsolute, 1, 1<<20, "ram", "swap")),
 		map[string]float64{"ram": st.mem, "swap": st.swap})
 	if st.memMax > 0 {
