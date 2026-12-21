@@ -394,13 +394,16 @@ func allTools() []*Tool {
 		},
 		{
 			Name: "run_function",
-			Description: "Run a live function on a node and read its table, e.g. 'processes' (top processes by CPU and memory), 'network-connections', 'logs' (with args like {\"query\":\"error\"}), " +
-				"'systemd-services', 'mount-points'. Read-only. Rows are capped; pass function arguments to filter.",
+			Description: "Run a live function on a node and read its table, e.g. 'processes' (every process with CPU, memory, swap, disk read and write per second, " +
+				"and the container it runs in), 'network-connections', 'logs' (with args like {\"query\":\"error\"}), 'systemd-services', 'mount-points'. Read-only. " +
+				"Rows are sorted (largest first for numbers) and capped; totals_all_rows sums the measured columns over every row. To find what uses CPU, disk or memory, " +
+				"sort processes by 'cpu', 'read', 'write', 'rss' or 'swap'.",
 			Properties: map[string]any{
 				"node":     pNode,
 				"function": map[string]any{"type": "string", "description": "Function name from list_functions."},
 				"args":     map[string]any{"type": "object", "description": "Function arguments as strings, e.g. {\"after\":\"-3600\",\"query\":\"oom\"}."},
 				"limit":    map[string]any{"type": "integer", "description": "Maximum rows (default 40)."},
+				"sort":     map[string]any{"type": "string", "description": "Column key or label to sort by, e.g. 'write'; numbers largest first. Default: the table's own order."},
 			},
 			Required: []string{"function"},
 			needsFn:  true,
@@ -932,56 +935,215 @@ func runFunction(ctx context.Context, tb *Toolbox, c Caller, a args) (any, error
 	if limit <= 0 || limit > 300 {
 		limit = 40
 	}
-	return compactFunction(raw, limit), nil
+	return compactFunction(raw, limit, a.str("sort"))
 }
 
-// compactFunction keeps a function's table readable for a model: column
-// names and the first rows as objects.
-func compactFunction(raw []byte, limit int) any {
+// fnColumn and fnTable are a function's table in either of the two formats a
+// node can return: Vitals' own ({"columns":[...],"rows":[...]}) or Netdata's
+// ({"columns":{key:{...}},"data":[...]}).
+type fnColumn struct {
+	key, label, unit, typ string
+}
+
+type fnTable struct {
+	cols []fnColumn
+	idx  []int // where each column's value is in a row
+	rows [][]any
+	sort string
+	desc bool
+}
+
+func parseFnTable(raw []byte) (*fnTable, map[string]any, bool) {
 	var r map[string]any
 	if json.Unmarshal(raw, &r) != nil {
-		return json.RawMessage(raw)
+		return nil, nil, false
 	}
-	data, ok := r["data"].([]any)
-	cols, okc := r["columns"].(map[string]any)
-	if !ok || !okc {
-		return r
+	t := &fnTable{}
+	rows := func(v any) {
+		list, _ := v.([]any)
+		for _, x := range list {
+			if row, ok := x.([]any); ok {
+				t.rows = append(t.rows, row)
+			}
+		}
 	}
-	type col struct {
-		idx  int
-		name string
-	}
-	var cs []col
-	for k, v := range cols {
-		m, _ := v.(map[string]any)
-		idx, _ := m["index"].(float64)
-		if vis, ok := m["visible"].(bool); ok && !vis {
-			if k != "PID" && k != "Message" && k != "MESSAGE" {
+	switch cols := r["columns"].(type) {
+	case []any: // Vitals
+		for i, c := range cols {
+			m, _ := c.(map[string]any)
+			key, _ := m["key"].(string)
+			label, _ := m["label"].(string)
+			unit, _ := m["unit"].(string)
+			typ, _ := m["type"].(string)
+			t.cols = append(t.cols, fnColumn{key, label, unit, typ})
+			t.idx = append(t.idx, i)
+		}
+		rows(r["rows"])
+		t.sort, _ = r["sort"].(string)
+		t.desc, _ = r["desc"].(bool)
+	case map[string]any: // Netdata
+		type nc struct {
+			c   fnColumn
+			idx int
+		}
+		var list []nc
+		for k, v := range cols {
+			m, _ := v.(map[string]any)
+			idx, _ := m["index"].(float64)
+			if vis, ok := m["visible"].(bool); ok && !vis && k != "PID" && k != "Message" && k != "MESSAGE" {
 				continue
 			}
+			name, _ := m["name"].(string)
+			unit, _ := m["units"].(string)
+			typ, _ := m["type"].(string)
+			if name == "" {
+				name = k
+			}
+			list = append(list, nc{fnColumn{k, name, unit, typ}, int(idx)})
 		}
-		cs = append(cs, col{int(idx), k})
+		sort.Slice(list, func(i, j int) bool { return list[i].idx < list[j].idx })
+		for _, x := range list {
+			t.cols = append(t.cols, x.c)
+			t.idx = append(t.idx, x.idx)
+		}
+		rows(r["data"])
+		t.sort, _ = r["default_sort_column"].(string)
+		t.desc = true
+	default:
+		return nil, r, false
 	}
-	sort.Slice(cs, func(i, j int) bool { return cs[i].idx < cs[j].idx })
-	var rows []map[string]any
-	for i, d := range data {
-		if i >= limit {
-			break
+	return t, r, len(t.cols) > 0
+}
+
+func (t *fnTable) column(name string) int {
+	for i, c := range t.cols {
+		if strings.EqualFold(c.key, name) || strings.EqualFold(c.label, name) {
+			return i
 		}
-		row, _ := d.([]any)
-		o := map[string]any{}
-		for _, c := range cs {
-			if c.idx < len(row) && row[c.idx] != nil {
-				o[c.name] = row[c.idx]
+	}
+	return -1
+}
+
+func (t *fnTable) numeric(i int) bool {
+	switch t.cols[i].typ {
+	case "number", "percent", "duration", "bar-with-integer", "integer", "bar":
+		return true
+	}
+	return false
+}
+
+// compactFunction keeps a function's table readable for a model: the rows
+// sorted (by sortBy, else the table's own order column; numbers largest
+// first), the first limit of them as objects with long text shortened, and
+// the totals of the measured columns over all rows, so the top consumers of
+// CPU, memory or disk are always in view.
+func compactFunction(raw []byte, limit int, sortBy string) (any, error) {
+	t, r, ok := parseFnTable(raw)
+	if !ok {
+		if r != nil {
+			return r, nil
+		}
+		return json.RawMessage(raw), nil
+	}
+	by, desc := t.sort, t.desc
+	if sortBy != "" {
+		if t.column(sortBy) < 0 {
+			var names []string
+			for _, c := range t.cols {
+				names = append(names, c.key)
+			}
+			return nil, fmt.Errorf("no column %q; columns: %s", sortBy, strings.Join(names, ", "))
+		}
+		by, desc = sortBy, true
+	}
+	sorted := ""
+	if ci := t.column(by); ci >= 0 {
+		if !t.numeric(ci) && sortBy != "" {
+			desc = false
+		}
+		at := t.idx[ci]
+		val := func(row []any) any {
+			if at < len(row) {
+				return row[at]
+			}
+			return nil
+		}
+		sort.SliceStable(t.rows, func(i, j int) bool {
+			a, b := val(t.rows[i]), val(t.rows[j])
+			fa, oka := a.(float64)
+			fb, okb := b.(float64)
+			switch {
+			case oka && okb:
+				if desc {
+					return fa > fb
+				}
+				return fa < fb
+			case oka != okb:
+				return oka // values before blanks
+			}
+			sa, sb := fmt.Sprint(a), fmt.Sprint(b)
+			if desc {
+				return sa > sb
+			}
+			return sa < sb
+		})
+		order := "ascending"
+		if desc {
+			order = "descending"
+		}
+		sorted = t.cols[ci].key + " (" + order + ")"
+	}
+	legend := map[string]string{}
+	totals := map[string]float64{}
+	for i, c := range t.cols {
+		l := c.label
+		if c.unit != "" {
+			l += " (" + c.unit + ")"
+		}
+		legend[c.key] = l
+		if c.unit != "" && c.typ != "duration" && t.numeric(i) {
+			totals[c.key] = 0
+		}
+	}
+	out := []map[string]any{}
+	for n, row := range t.rows {
+		for i, c := range t.cols {
+			if _, ok := totals[c.key]; ok && t.idx[i] < len(row) {
+				if f, ok := row[t.idx[i]].(float64); ok {
+					totals[c.key] += f
+				}
 			}
 		}
-		rows = append(rows, o)
+		if n >= limit {
+			continue
+		}
+		o := map[string]any{}
+		for i, c := range t.cols {
+			if t.idx[i] >= len(row) || row[t.idx[i]] == nil {
+				continue
+			}
+			v := row[t.idx[i]]
+			if s, ok := v.(string); ok && len(s) > 160 {
+				v = s[:160] + "…"
+			}
+			o[c.key] = v
+		}
+		out = append(out, o)
 	}
-	out := map[string]any{"rows_total": len(data), "rows": rows}
-	for _, k := range []string{"help", "status", "errorMessage"} {
-		if v, ok := r[k]; ok {
-			out[k] = v
+	for k, v := range totals {
+		totals[k] = math.Round(v*10) / 10
+	}
+	res := map[string]any{"rows_total": len(t.rows), "rows": out, "columns": legend}
+	if sorted != "" {
+		res["sorted_by"] = sorted
+	}
+	if len(totals) > 0 && len(t.rows) > 0 {
+		res["totals_all_rows"] = totals
+	}
+	for _, k := range []string{"help", "status", "errorMessage", "error_message"} {
+		if v, ok := r[k]; ok && v != "" {
+			res[k] = v
 		}
 	}
-	return out
+	return res, nil
 }

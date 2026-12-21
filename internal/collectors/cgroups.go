@@ -28,8 +28,58 @@ type Cgroups struct {
 	svcSeen map[string]bool
 }
 
+// sharedDocker is the Docker API client of the cgroups collector and of the
+// processes function, so container names are looked up once.
+var sharedDocker = newDockerClient()
+
 func NewCgroups() *Cgroups {
-	return &Cgroups{root: sysPath("fs/cgroup"), charts: map[string]*model.ChartDef{}, docker: newDockerClient(), svcSeen: map[string]bool{}}
+	return &Cgroups{root: sysPath("fs/cgroup"), charts: map[string]*model.ChartDef{}, docker: sharedDocker, svcSeen: map[string]bool{}}
+}
+
+var (
+	reProcCtrID = regexp.MustCompile(`([0-9a-f]{64})(?:\.scope)?$`)
+	reProcLXC   = regexp.MustCompile(`lxc\.payload\.([^/]+)`)
+)
+
+// ProcessContainers tells which container each process runs in, by PID,
+// from /proc/<pid>/cgroup: the Docker name when the Docker API is reachable,
+// else the first 12 characters of the container ID. Processes that are not
+// in a container are left out.
+func ProcessContainers(pids []int) map[int]string {
+	out := map[int]string{}
+	var names map[string]dockerContainer
+	looked := false
+	for _, pid := range pids {
+		lines, err := readLines(procPath(fmt.Sprint(pid), "cgroup"))
+		if err != nil {
+			continue
+		}
+		for _, l := range lines {
+			parts := strings.SplitN(l, ":", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			path := parts[2]
+			if m := reProcLXC.FindStringSubmatch(path); m != nil {
+				out[pid] = m[1]
+				break
+			}
+			m := reProcCtrID.FindStringSubmatch(path)
+			if m == nil {
+				continue
+			}
+			if !looked {
+				names, looked = sharedDocker.containers(), true
+			}
+			if dc, ok := names[m[1]]; ok {
+				out[pid] = dc.Name
+			} else {
+				out[pid] = m[1][:12]
+			}
+			break
+		}
+	}
+	return out
 }
 
 func (c *Cgroups) Name() string { return "cgroups" }

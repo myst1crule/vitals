@@ -259,3 +259,82 @@ func TestCompatProvider(t *testing.T) {
 		t.Fatalf("tool message %v", last)
 	}
 }
+
+// a node's process table arrives unsorted, in Vitals' format: the model must
+// still see the biggest consumers first, whatever the size of the table
+func TestCompactFunctionProcesses(t *testing.T) {
+	type tbl struct {
+		Columns []map[string]any `json:"columns"`
+		Rows    [][]any          `json:"rows"`
+		Sort    string           `json:"sort"`
+		Desc    bool             `json:"desc"`
+	}
+	tb := tbl{Sort: "cpu", Desc: true, Columns: []map[string]any{
+		{"key": "pid", "label": "PID", "type": "number"}, {"key": "name", "label": "Name", "type": "string"},
+		{"key": "cmd", "label": "Command", "type": "string", "wide": true}, {"key": "container", "label": "Container", "type": "string"},
+		{"key": "cpu", "label": "CPU", "type": "percent", "unit": "%"}, {"key": "write", "label": "Write", "type": "number", "unit": "KiB/s"},
+		{"key": "threads", "label": "Threads", "type": "number"},
+	}}
+	for pid := 1; pid <= 500; pid++ { // low PIDs first, as /proc lists them
+		tb.Rows = append(tb.Rows, []any{pid, fmt.Sprint("kworker/", pid), strings.Repeat("x", 400), "", 0.1, 0, 1})
+	}
+	tb.Rows = append(tb.Rows, []any{9001, "ffmpeg", "ffmpeg -i rtsp://cam", "frigate", 180.5, 12.5, 9},
+		[]any{9002, "rsync", "rsync -a /a /b", "", 3.0, 40960.0, 1})
+	raw, _ := json.Marshal(tb)
+
+	v, err := compactFunction(raw, 5, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := v.(map[string]any)
+	rows := out["rows"].([]map[string]any)
+	if out["rows_total"] != 502 || len(rows) != 5 || rows[0]["name"] != "ffmpeg" || rows[0]["container"] != "frigate" || rows[1]["name"] != "rsync" {
+		t.Fatalf("default order (cpu): %v", out)
+	}
+	if s := rows[2]["cmd"].(string); len(s) > 170 || !strings.HasSuffix(s, "…") {
+		t.Fatalf("long text not shortened: %d", len(s))
+	}
+	tot := out["totals_all_rows"].(map[string]float64)
+	if tot["write"] != 40972.5 || tot["cpu"] != 233.5 || out["columns"].(map[string]string)["write"] != "Write (KiB/s)" {
+		t.Fatalf("totals: %v %v", tot, out["columns"])
+	}
+	if _, ok := tot["threads"]; ok {
+		t.Fatal("a column without a unit was totalled")
+	}
+
+	v, err = compactFunction(raw, 3, "Write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = v.(map[string]any)["rows"].([]map[string]any)
+	if rows[0]["name"] != "rsync" || rows[1]["name"] != "ffmpeg" || v.(map[string]any)["sorted_by"] != "write (descending)" {
+		t.Fatalf("sorted by write: %v", v)
+	}
+	if _, err := compactFunction(raw, 3, "disk"); err == nil || !strings.Contains(err.Error(), "write") {
+		t.Fatalf("unknown column: %v", err)
+	}
+	// the whole answer stays well under the tool result cap
+	b, _ := json.Marshal(func() any { v, _ := compactFunction(raw, 40, "cpu"); return v }())
+	if len(b) > MaxResult/2 {
+		t.Fatalf("result too large: %d bytes", len(b))
+	}
+
+	// Netdata's format (plugin functions) is sorted the same way
+	nd := map[string]any{"status": 200, "type": "table", "default_sort_column": "CPU",
+		"columns": map[string]any{
+			"PID":  map[string]any{"index": 0, "name": "PID", "type": "integer", "visible": false},
+			"Cmd":  map[string]any{"index": 1, "name": "Command", "type": "string", "visible": true},
+			"CPU":  map[string]any{"index": 2, "name": "CPU", "type": "bar-with-integer", "units": "%", "visible": true},
+			"Hide": map[string]any{"index": 3, "name": "Hidden", "type": "string", "visible": false},
+		},
+		"data": []any{[]any{1, "init", 0.5, "h"}, []any{2, "java", 95.0, "h"}, []any{3, "sshd", 1.0, "h"}}}
+	raw, _ = json.Marshal(nd)
+	v, err = compactFunction(raw, 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = v.(map[string]any)["rows"].([]map[string]any)
+	if len(rows) != 2 || rows[0]["Cmd"] != "java" || rows[0]["PID"] != 2.0 || rows[0]["Hide"] != nil || v.(map[string]any)["status"] != 200.0 {
+		t.Fatalf("netdata table: %v", v)
+	}
+}

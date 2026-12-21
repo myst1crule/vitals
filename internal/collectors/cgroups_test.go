@@ -191,3 +191,29 @@ func TestCgroupNone(t *testing.T) {
 		t.Fatalf("init on a missing tree: %v", err)
 	}
 }
+
+func TestProcessContainers(t *testing.T) {
+	old := ProcRoot
+	ProcRoot = t.TempDir()
+	t.Cleanup(func() { ProcRoot = old })
+	id := testContainerID
+	writeFiles(t, ProcRoot, map[string]string{
+		"10/cgroup": "12:pids:/docker/" + id + "\n4:memory:/docker/" + id + "\n1:name=systemd:/docker/" + id + "\n", // cgroup v1, cgroupfs
+		"11/cgroup": "0::/system.slice/docker-" + id + ".scope\n",                                                   // cgroup v2, systemd
+		"12/cgroup": "0::/../../system.slice/docker-" + id + ".scope\n",                                             // seen from a container's own cgroup namespace
+		"13/cgroup": "0::/lxc.payload.web/init.scope\n",
+		"14/cgroup": "0::/system.slice/sshd.service\n",
+		"15/cgroup": "0::/init.scope\n",
+	})
+	got := ProcessContainers([]int{10, 11, 12, 13, 14, 15, 99})
+	// the Docker API is not reachable here, so containers are named by ID
+	want := map[int]string{10: id[:12], 11: id[:12], 12: id[:12], 13: "web"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for pid, n := range want {
+		if got[pid] != n {
+			t.Fatalf("pid %d: %q, want %q (all: %v)", pid, got[pid], n, got)
+		}
+	}
+}

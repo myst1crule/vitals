@@ -147,8 +147,14 @@ func addCharts(t *Table) {
 	case "processes":
 		t.Charts = map[string]FnChart{"cpu": {"CPU", "stacked-bar", []string{"cpu"}}, "memory": {"Memory", "stacked-bar", []string{"rss", "swap"}},
 			"io": {"Disk I/O", "stacked-bar", []string{"read", "write"}}, "threads": {"Threads", "bar", []string{"threads"}}, "count": {"Processes", "bar", nil}}
-		t.GroupBy = gb("group=App group", "user=User", "name=Name", "state=State")
-		t.DefaultCharts = [][]string{{"cpu", "group"}, {"memory", "group"}}
+		t.GroupBy = gb("group=App group", "container=Container", "user=User", "name=Name", "state=State")
+		t.DefaultCharts = [][]string{{"cpu", "group"}, {"io", "group"}, {"memory", "group"}}
+		for _, r := range t.Rows {
+			if r[2] != hostContainer { // with containers running, show what each uses
+				t.DefaultCharts = [][]string{{"cpu", "container"}, {"io", "container"}, {"memory", "container"}}
+				break
+			}
+		}
 	case "network-connections":
 		t.Charts = map[string]FnChart{"count": {"Connections", "bar", nil}, "queues": {"Socket queues", "stacked-bar", []string{"txq", "rxq"}}}
 		t.GroupBy = gb("state=State", "process=Process", "protocol=Protocol", "remote=Remote address", "lport=Local port")
@@ -164,17 +170,27 @@ func addCharts(t *Table) {
 	}
 }
 
+// hostContainer is the container column of processes that run outside any
+// container (container names cannot contain parentheses).
+const hostContainer = "(host)"
+
 func processes() (*Table, error) {
 	snap := collectors.ProcessSnapshot()
 	if snap == nil {
 		return nil, fmt.Errorf("the apps collector is disabled")
 	}
-	t := &Table{Title: "Processes", Sort: "cpu", Desc: true, Facets: []string{"user", "group", "state"},
-		Columns: []Column{{"pid", "PID", "number", "", false}, {"name", "Name", "string", "", false}, {"cmd", "Command", "string", "", true},
-			{"user", "User", "string", "", false}, {"group", "App group", "string", "", false}, {"state", "State", "string", "", false},
+	pids := make([]int, len(snap))
+	for i, p := range snap {
+		pids[i] = p.PID
+	}
+	ctr := collectors.ProcessContainers(pids)
+	t := &Table{Title: "Processes", Sort: "cpu", Desc: true, Facets: []string{"container", "user", "group", "state"},
+		// what tells processes apart comes first, so it fits a phone's width
+		Columns: []Column{{"pid", "PID", "number", "", false}, {"name", "Name", "string", "", false}, {"container", "Container", "string", "", false},
 			{"cpu", "CPU", "percent", "%", false}, {"rss", "Memory", "number", "MiB", false}, {"swap", "Swap", "number", "MiB", false},
-			{"threads", "Threads", "number", "", false}, {"read", "Read", "number", "KiB/s", false}, {"write", "Write", "number", "KiB/s", false},
-			{"uptime", "Uptime", "duration", "s", false}, {"ppid", "PPID", "number", "", false}}}
+			{"read", "Read", "number", "KiB/s", false}, {"write", "Write", "number", "KiB/s", false}, {"threads", "Threads", "number", "", false},
+			{"user", "User", "string", "", false}, {"group", "App group", "string", "", false}, {"state", "State", "string", "", false},
+			{"uptime", "Uptime", "duration", "s", false}, {"ppid", "PPID", "number", "", false}, {"cmd", "Command", "string", "", true}}}
 	for _, p := range snap {
 		cmd := strings.TrimSpace(strings.ReplaceAll(readFile(filepath.Join(collectors.ProcRoot, strconv.Itoa(p.PID), "cmdline")), "\x00", " "))
 		if cmd == "" {
@@ -183,8 +199,12 @@ func processes() (*Table, error) {
 		if len(cmd) > 300 {
 			cmd = cmd[:300] + "…"
 		}
-		t.Rows = append(t.Rows, []any{p.PID, p.Name, cmd, p.User, p.Group, p.State, round(p.CPU, 2), round(p.RSS, 1), round(p.Swap, 1), p.Threads,
-			round(p.ReadKBs, 1), round(p.WriteKBs, 1), int64(p.Uptime), p.PPID})
+		c := ctr[p.PID]
+		if c == "" {
+			c = hostContainer
+		}
+		t.Rows = append(t.Rows, []any{p.PID, p.Name, c, round(p.CPU, 2), round(p.RSS, 1), round(p.Swap, 1),
+			round(p.ReadKBs, 1), round(p.WriteKBs, 1), p.Threads, p.User, p.Group, p.State, int64(p.Uptime), p.PPID, cmd})
 	}
 	return t, nil
 }
