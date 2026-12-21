@@ -5,6 +5,7 @@ package collectors
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -44,6 +45,7 @@ func (p *Proc) kernel(b *Batch) {
 	p.throttling(b)
 	p.powercap(b)
 	p.amdgpu(b)
+	p.intelgpu(b)
 	p.infiniband(b)
 	if b.T%5 == 0 {
 		p.cpuidle(b)
@@ -997,6 +999,129 @@ func (p *Proc) amdgpu(b *Batch) {
 				dims(model.AlgAbsolute, 1, 1, "usage")), map[string]float64{"usage": float64(used) * 100 / float64(total)})
 			b.Emit(mk("amdgpu.gpu_mem_"+kind+"_usage", "GPU "+strings.ReplaceAll(kind, "_", " ")+" memory usage", "MiB", "stacked", 5+i*2,
 				dims(model.AlgAbsolute, 1, 1<<20, "free", "used")), map[string]float64{"free": float64(total - used), "used": float64(used)})
+		}
+	}
+}
+
+// ---- GPUs (Intel, through the i915 and xe drivers) ----
+
+type rc6Sample struct {
+	at time.Time
+	ms float64
+}
+
+// intelGT is a graphics tile's files: its sleep (RC6) residency and its
+// actual and requested frequency.
+type intelGT struct {
+	name, rc6, act, cur string
+}
+
+// intelGTs finds the GTs of an Intel card: card/gt/gtN on i915 (Linux 5.17
+// and later; gt0 has the card's legacy files too), card/power and
+// card/gt_*_freq_mhz on older i915, device/tileN/gtN on xe.
+func intelGTs(card, driver string) []intelGT {
+	var out []intelGT
+	if driver == "xe" {
+		gts, _ := filepath.Glob(filepath.Join(card, "device", "tile*", "gt*"))
+		for _, g := range gts {
+			out = append(out, intelGT{name: filepath.Base(g), rc6: filepath.Join(g, "gtidle", "idle_residency_ms"),
+				act: filepath.Join(g, "freq0", "act_freq"), cur: filepath.Join(g, "freq0", "cur_freq")})
+		}
+		return out
+	}
+	gts, _ := filepath.Glob(filepath.Join(card, "gt", "gt[0-9]*"))
+	for _, g := range gts {
+		out = append(out, intelGT{name: filepath.Base(g), rc6: filepath.Join(g, "rc6_residency_ms"),
+			act: filepath.Join(g, "rps_act_freq_mhz"), cur: filepath.Join(g, "rps_cur_freq_mhz")})
+	}
+	if len(out) == 0 {
+		out = append(out, intelGT{name: "gt0"})
+	}
+	// the legacy files, for gt0 or on kernels without card/gt
+	for i := range out {
+		if out[i].name != "gt0" {
+			continue
+		}
+		for _, f := range []struct {
+			p    *string
+			path string
+		}{{&out[i].rc6, filepath.Join(card, "power", "rc6_residency_ms")}, {&out[i].act, filepath.Join(card, "gt_act_freq_mhz")}, {&out[i].cur, filepath.Join(card, "gt_cur_freq_mhz")}} {
+			if *f.p == "" || !exists(*f.p) {
+				*f.p = f.path
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return len(out[i].name) < len(out[j].name) || len(out[i].name) == len(out[j].name) && out[i].name < out[j].name
+	})
+	return out
+}
+
+// intelgpu charts Intel GPUs from sysfs, which needs no privileges: how
+// busy each GT is (the time it spends out of its RC6 sleep state) and its
+// clock. What each engine and process does on it comes from the apps
+// collector (gpu.engine_utilization, apps.gpu).
+func (p *Proc) intelgpu(b *Batch) {
+	ents, _ := os.ReadDir(sysPath("class/drm"))
+	for _, e := range ents {
+		if !reDRMCard.MatchString(e.Name()) {
+			continue
+		}
+		card := sysPath("class/drm", e.Name())
+		dev := filepath.Join(card, "device")
+		driver := driverName(dev)
+		if driver != "i915" && driver != "xe" {
+			continue
+		}
+		name := e.Name()
+		labels := map[string]string{"card": name, "driver": driver, "pcie_id": filepath.Base(mustReadlink(dev)), "device_id": readString(filepath.Join(dev, "device"))}
+		mk := func(id, title, units, typ string, off int) *model.ChartDef {
+			return p.chart(id+"_"+name, func() *model.ChartDef {
+				c := def("GPUs", name, id, title, units, typ, 3020+off, nil)
+				c.Labels = labels
+				return c
+			})
+		}
+		gts := intelGTs(card, driver)
+		now := drmNow()
+		busy := map[string]float64{}
+		var busyIDs, freqIDs []string
+		freq := map[string]float64{}
+		for _, g := range gts {
+			if ms, ok := readInt(g.rc6); ok {
+				if p.rc6 == nil {
+					p.rc6 = map[string]rc6Sample{}
+				}
+				k := name + "/" + g.name
+				prev, had := p.rc6[k]
+				p.rc6[k] = rc6Sample{now, float64(ms)}
+				if dt := now.Sub(prev.at).Seconds() * 1000; had && dt > 0 && float64(ms) >= prev.ms {
+					busyIDs = append(busyIDs, g.name)
+					busy[g.name] = min(max(100-(float64(ms)-prev.ms)/dt*100, 0), 100)
+				}
+			}
+			pre := ""
+			if len(gts) > 1 {
+				pre = g.name + "_"
+			}
+			if v, ok := readInt(g.act); ok {
+				freqIDs = append(freqIDs, pre+"actual")
+				freq[pre+"actual"] = float64(v)
+			}
+			if v, ok := readInt(g.cur); ok {
+				freqIDs = append(freqIDs, pre+"requested")
+				freq[pre+"requested"] = float64(v)
+			}
+		}
+		if len(busyIDs) > 0 {
+			c := mk("intelgpu.busy", "GPU busy (time awake, out of RC6 sleep)", "percentage", "line", 0)
+			setDims(c, model.AlgAbsolute, 1, 1, busyIDs)
+			b.Emit(c, busy)
+		}
+		if len(freqIDs) > 0 {
+			c := mk("intelgpu.frequency", "GPU frequency", "MHz", "line", 1)
+			setDims(c, model.AlgAbsolute, 1, 1, freqIDs)
+			b.Emit(c, freq)
 		}
 	}
 }

@@ -395,12 +395,12 @@ func allTools() []*Tool {
 		{
 			Name: "run_function",
 			Description: "Run a live function on a node and read its table, e.g. 'processes' (every process with CPU, memory, swap, disk read and write per second, " +
-				"and the container it runs in), 'network-connections', 'logs', 'systemd-services', 'mount-points'. Read-only. " +
+				"the container it runs in and, when processes have a GPU open, gpu (% busy of its busiest GPU engine), gpu_engines and gpu_mem), 'network-connections', 'logs', 'systemd-services', 'mount-points'. Read-only. " +
 				"logs reads one source at a time, newest first, and lists the node's sources in log_sources: the systemd journal, log files ('file:/var/log/messages') " +
 				"and container logs ('docker' for all containers, 'docker:<name>' for one); args like {\"source\":\"docker:frigate\",\"after\":\"-3600\",\"query\":\"error\"}, " +
 				"and {\"PRIORITY\":\"0,1,2,3\"} for errors and worse; facets_top counts entries by field (priority, container, unit...) over the whole range. " +
 				"Rows are sorted (largest first for numbers) and capped; totals_all_rows sums the measured columns over every row. To find what uses CPU, disk or memory, " +
-				"sort processes by 'cpu', 'read', 'write', 'rss' or 'swap'.",
+				"sort processes by 'cpu', 'gpu', 'read', 'write', 'rss' or 'swap'.",
 			Properties: map[string]any{
 				"node":     pNode,
 				"function": map[string]any{"type": "string", "description": "Function name from list_functions."},

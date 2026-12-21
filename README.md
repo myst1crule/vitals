@@ -21,7 +21,8 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Mobile push | Install the dashboard as an app on a phone, tablet or desktop and get alerts as push notifications, with no app store and no relay service in between. Per device: all alerts, critical only or paused, and which nodes. See [Mobile push](#mobile-push). |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
 | Multi-node views | Every chart can aggregate any set of nodes, grouped by dimension, node or instance. |
-| Functions | Live process table, network connections, log search (systemd journal, the log files it finds, container logs), systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
+| GPUs | Intel (i915, xe) and AMD GPUs with no extra software: how busy the GPU is, its clock, how busy each engine is (3D/compute, video decode/encode...), and **GPU use per process, application and container**, apart from CPU. NVIDIA through Netdata's nvidia_smi collector. See [GPUs](#gpus). |
+| Functions | Live process table (CPU, GPU, memory, disk I/O, container), network connections, log search (systemd journal, the log files it finds, container logs), systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
 | Access control | Users with roles (viewer, manager, admin), API tokens, anonymous read-only mode, audit log of every change. |
 | Netdata collectors | Netdata's own plugins (go.d with its 100+ modules, python.d, charts.d, ebpf, systemd-journal, network-viewer, custom `*.plugin`) run unmodified, with their functions, virtual nodes and collector jobs. See [Netdata collectors](#netdata-collectors). |
 | Netdata API | Netdata's agent API (`/api/v1`, `/api/v2`, `/api/v3`), so scripts, Home Assistant's Netdata integration, Nagios/Zabbix checks, badges and Prometheus scrapes written for Netdata work unchanged. See [Netdata API](#netdata-api). |
@@ -158,6 +159,18 @@ Without `-config`, `/etc/vitals/vitals.yaml` is used if it exists.
 - **Shift+drag** highlights an interval on every chart. The Anomalies page ranks metrics by anomaly rate inside it; Correlations ranks the metrics that changed most compared to the period before it.
 - **Metrics** groups every chart by section and family with a filterable table of contents. With "All nodes" selected, each chart aggregates the same metric across nodes; switch its grouping to *by node* or *by instance* to compare them.
 - **Logs** searches the systemd journal, every text log under `/var/log` (Vitals looks through the whole directory rather than a list of names, so unusual names and subdirectories are found too; rotated, compressed and binary files are skipped), and each container's logs through the Docker or Podman API, wherever the engine keeps them (one container, or all of them merged). Filter by priority, container, unit or any field, search the text, zoom on the histogram, or follow live. Logs elsewhere are added with `logs.files` in the config file or `VITALS_LOG_PATHS` in Docker (mount them under `/host`). A line's own level (`ERROR`, `level=warn`, JSON `"level"`) sets its priority; a container's stderr line without one counts as *notice*.
+
+## GPUs
+
+Vitals reads GPUs through the kernel's DRM driver, with nothing to install and no extra privileges for the card itself:
+
+- **Intel** (i915 and xe, integrated and Arc): *GPU busy*, the time the GPU is awake (out of its RC6 sleep state), and the actual and requested clock, from sysfs (`intelgpu.busy`, `intelgpu.frequency`).
+- **AMD** (amdgpu): utilization, memory utilization, clocks and VRAM/GTT use (`amdgpu.*`).
+- **Every process with a GPU open** (Intel, AMD and other DRM drivers), from the statistics the kernel publishes for each GPU client in `/proc/<pid>/fdinfo`: how busy each engine class is (*render* for 3D and compute, *video* for hardware decode and encode, *video-enhance* for scaling and colour conversion, *copy*), and the client's GPU memory. Vitals sums them per GPU (`gpu.engine_utilization`), per application group and user (`apps.gpu`, `users.gpu`) and per container (`gpu.container_utilization`). The Processes table gets *GPU* (the busy percentage of the process's busiest engine; 100% is one engine busy all the time), *GPU engines* and *GPU memory* columns, and a GPU chart beside the CPU chart.
+
+CPU and GPU are separate: a process's CPU column is only its time on the CPU. A video app (Frigate, Plex, Jellyfin, ffmpeg) using a lot of CPU while the GPU's video engine sits idle is decoding in software: its hardware acceleration is off or not working.
+
+Per-process figures need a kernel that publishes them (for Intel, Linux 5.19 or later); on older kernels the Processes table still shows which processes have the GPU open, as *open (no usage stats)*, and the card's busy and clock charts work. In Docker, the compose file's `pid: host`, `/proc` and `/sys` mounts and `SYS_PTRACE` are all it takes; the container does not need `/dev/dri`. NVIDIA's proprietary driver does not publish these statistics: use the nvidia_smi collector of Netdata's go.d plugin from the [plugin pack](#netdata-collectors), which runs NVIDIA's `nvidia-smi` tool (in Docker, through NVIDIA's container toolkit).
 
 ## Streaming: parents and children
 

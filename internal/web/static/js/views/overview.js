@@ -17,6 +17,7 @@ const SECTION_INFO = {
   'Containers & VMs': 'Resource usage of containers and virtual machines (cgroups).',
   'systemd Services': 'Resource usage of systemd services (cgroups).',
   'Sensors': 'Hardware temperatures, fans, voltages and power.',
+  'GPUs': 'Graphics processors: how busy each GPU is, its clock, how busy each of its engines is (render for 3D and compute, video for hardware decode and encode), and which containers use it. Per-process GPU use is in the Processes table.',
   'Anomaly Detection': 'Machine-learning anomaly detection: every metric is scored every second by an unsupervised model trained on its own history.',
   'Vitals Agent': 'Resource usage of the Vitals agent itself.',
 };

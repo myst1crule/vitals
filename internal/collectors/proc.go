@@ -18,6 +18,7 @@ type Proc struct {
 	diskPrev map[string][]float64
 	cores    int
 	k        *kstate
+	rc6      map[string]rc6Sample // Intel GPU sleep time, by card and GT
 }
 
 func NewProc() *Proc {

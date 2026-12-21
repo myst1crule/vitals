@@ -60,6 +60,15 @@ type ProcInfo struct {
 	WriteKBs float64 `json:"write_kib_s"`
 	Started  int64   `json:"started"`
 	Uptime   float64 `json:"uptime_s"`
+	// GPU: the busy percentage of the process's busiest GPU engine (100 is
+	// one engine busy all the time), each engine it uses, the GPU memory of
+	// its clients and how many it has open. GPUStats is false when the
+	// kernel does not report busy time (i915 before Linux 5.19).
+	GPU        float64 `json:"gpu,omitempty"`
+	GPUEngines string  `json:"gpu_engines,omitempty"`
+	GPUMem     float64 `json:"gpu_mem_mib,omitempty"`
+	GPUClients int     `json:"gpu_clients,omitempty"`
+	GPUStats   bool    `json:"gpu_stats,omitempty"`
 }
 
 type procPrev struct {
@@ -67,7 +76,9 @@ type procPrev struct {
 	ticks   float64
 	rbytes  float64
 	wbytes  float64
-	fdLimit float64 // soft RLIMIT_NOFILE, read once per process
+	fdLimit float64  // soft RLIMIT_NOFILE, read once per process
+	drmFDs  []string // its file descriptors open on /dev/dri
+	drmNext int64    // when to look through its file descriptors again
 }
 
 // countFDs returns how many file descriptors pid has open, or -1 if they
@@ -113,6 +124,8 @@ type Apps struct {
 	seen     map[string]map[string]bool
 	pageSize float64
 	bootTime float64
+	drm      *drmTracker
+	gpuCtrs  map[string]bool // containers seen using a GPU
 
 	mu   sync.RWMutex
 	snap []ProcInfo
@@ -134,7 +147,8 @@ func NewApps(groups []AppGroup) *Apps {
 	if len(groups) == 0 {
 		groups = DefaultAppGroups
 	}
-	a := &Apps{groups: groups, prev: map[int]procPrev{}, charts: map[string]*model.ChartDef{}, seen: map[string]map[string]bool{}, pageSize: float64(os.Getpagesize())}
+	a := &Apps{groups: groups, prev: map[int]procPrev{}, charts: map[string]*model.ChartDef{}, seen: map[string]map[string]bool{}, pageSize: float64(os.Getpagesize()),
+		drm: newDRMTracker(), gpuCtrs: map[string]bool{}}
 	appsInstance = a
 	return a
 }
@@ -187,6 +201,7 @@ type agg struct {
 	fds, fdPct                             float64
 	fdsKnown                               bool
 	cpu, mem, swap, threads, procs, rd, wr float64
+	gpu                                    float64
 }
 
 func (a *Apps) Collect(b *Batch) error {
@@ -204,6 +219,8 @@ func (a *Apps) Collect(b *Batch) error {
 	next := make(map[int]procPrev, len(a.prev))
 	snap := make([]ProcInfo, 0, len(entries))
 	uptime := pf(strings.Fields(readString(procPath("uptime")) + " 0")[0])
+	a.drm.begin()
+	gpuPIDs := map[int]float64{} // processes with GPU busy time -> % busy
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
@@ -256,6 +273,10 @@ func (a *Apps) Collect(b *Batch) error {
 		} else {
 			cur.fdLimit = fdSoftLimit(e.Name())
 		}
+		if p, ok := a.prev[pid]; ok && p.start == start {
+			cur.drmFDs, cur.drmNext = p.drmFDs, p.drmNext
+		}
+		gu := a.drm.process(pid, &cur, b.T, uptime-float64(start)/clkTck < 10)
 		next[pid] = cur
 		fds := countFDs(e.Name())
 		var dCPU, dR, dW float64
@@ -299,6 +320,9 @@ func (a *Apps) Collect(b *Batch) error {
 			g.procs++
 			g.rd += dR
 			g.wr += dW
+			if gu.stats {
+				g.gpu += gu.busiest()
+			}
 			if fds >= 0 {
 				g.fds += fds
 				g.fdsKnown = true
@@ -307,10 +331,18 @@ func (a *Apps) Collect(b *Batch) error {
 				}
 			}
 		}
-		snap = append(snap, ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: f[0], CPU: dCPU,
+		pi := ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: f[0], CPU: dCPU,
 			RSS: rss / (1 << 20), Swap: swap / (1 << 20), Threads: int(threads), ReadKBs: dR, WriteKBs: dW,
-			Started: int64(a.bootTime + float64(start)/clkTck), Uptime: uptime - float64(start)/clkTck})
+			Started: int64(a.bootTime + float64(start)/clkTck), Uptime: uptime - float64(start)/clkTck}
+		if gu.clients > 0 {
+			pi.GPU, pi.GPUEngines, pi.GPUMem, pi.GPUClients, pi.GPUStats = gu.busiest(), gu.describe(), gu.mem/(1<<20), gu.clients, gu.stats
+			if gu.stats {
+				gpuPIDs[pid] = pi.GPU
+			}
+		}
+		snap = append(snap, pi)
 	}
+	a.drm.end()
 	a.prev = next
 	a.mu.Lock()
 	a.snap = snap
@@ -322,6 +354,7 @@ func (a *Apps) Collect(b *Batch) error {
 	a.emit(b, "users", "Users", 21000, byUser)
 	a.emitFDs(b, "app", "app_group", byGroup, 20100)
 	a.emitFDs(b, "user", "user", byUser, 21100)
+	a.emitGPU(b, gpuPIDs)
 	return nil
 }
 
@@ -369,6 +402,9 @@ func (a *Apps) emit(b *Batch, prefix, section string, prio int, m map[string]*ag
 		{"processes", "Processes", "processes", "stacked", func(g *agg) float64 { return g.procs }, 1},
 		{"preads", "Disk reads", "KiB/s", "stacked", func(g *agg) float64 { return g.rd }, 1},
 		{"pwrites", "Disk writes", "KiB/s", "stacked", func(g *agg) float64 { return g.wr }, 1},
+	}
+	if a.drm.stats {
+		metrics = append(metrics, metric{"gpu", "GPU utilization", "percentage", "stacked", func(g *agg) float64 { return g.gpu }, 1})
 	}
 	seen := a.seen[prefix]
 	if seen == nil {

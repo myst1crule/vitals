@@ -147,6 +147,13 @@ func addCharts(t *Table) {
 	case "processes":
 		t.Charts = map[string]FnChart{"cpu": {"CPU", "stacked-bar", []string{"cpu"}}, "memory": {"Memory", "stacked-bar", []string{"rss", "swap"}},
 			"io": {"Disk I/O", "stacked-bar", []string{"read", "write"}}, "threads": {"Threads", "bar", []string{"threads"}}, "count": {"Processes", "bar", nil}}
+		hasGPU := false
+		for _, c := range t.Columns {
+			hasGPU = hasGPU || c.Key == "gpu"
+		}
+		if hasGPU {
+			t.Charts["gpu"] = FnChart{"GPU", "stacked-bar", []string{"gpu"}}
+		}
 		t.GroupBy = gb("group=App group", "container=Container", "user=User", "name=Name", "state=State")
 		t.DefaultCharts = [][]string{{"cpu", "group"}, {"io", "group"}, {"memory", "group"}}
 		for _, r := range t.Rows {
@@ -154,6 +161,9 @@ func addCharts(t *Table) {
 				t.DefaultCharts = [][]string{{"cpu", "container"}, {"io", "container"}, {"memory", "container"}}
 				break
 			}
+		}
+		if hasGPU {
+			t.DefaultCharts = append(t.DefaultCharts[:1:1], append([][]string{{"gpu", t.DefaultCharts[0][1]}}, t.DefaultCharts[1:]...)...)
 		}
 	case "network-connections":
 		t.Charts = map[string]FnChart{"count": {"Connections", "bar", nil}, "queues": {"Socket queues", "stacked-bar", []string{"txq", "rxq"}}}
@@ -174,8 +184,11 @@ func addCharts(t *Table) {
 // container (container names cannot contain parentheses).
 const hostContainer = "(host)"
 
+// processSnapshot is the apps collector's process table (replaced in tests).
+var processSnapshot = collectors.ProcessSnapshot
+
 func processes() (*Table, error) {
-	snap := collectors.ProcessSnapshot()
+	snap := processSnapshot()
 	if snap == nil {
 		return nil, fmt.Errorf("the apps collector is disabled")
 	}
@@ -184,13 +197,28 @@ func processes() (*Table, error) {
 		pids[i] = p.PID
 	}
 	ctr := collectors.ProcessContainers(pids)
-	t := &Table{Title: "Processes", Sort: "cpu", Desc: true, Facets: []string{"container", "user", "group", "state"},
-		// what tells processes apart comes first, so it fits a phone's width
-		Columns: []Column{{"pid", "PID", "number", "", false}, {"name", "Name", "string", "", false}, {"container", "Container", "string", "", false},
-			{"cpu", "CPU", "percent", "%", false}, {"rss", "Memory", "number", "MiB", false}, {"swap", "Swap", "number", "MiB", false},
-			{"read", "Read", "number", "KiB/s", false}, {"write", "Write", "number", "KiB/s", false}, {"threads", "Threads", "number", "", false},
-			{"user", "User", "string", "", false}, {"group", "App group", "string", "", false}, {"state", "State", "string", "", false},
-			{"uptime", "Uptime", "duration", "s", false}, {"ppid", "PPID", "number", "", false}, {"cmd", "Command", "string", "", true}}}
+	// GPU columns when a process has a GPU open: its busiest engine (with
+	// the kernel's per-client busy time), the engines it uses and its memory
+	var gpuOpen, gpuStats bool
+	for _, p := range snap {
+		gpuOpen = gpuOpen || p.GPUClients > 0
+		gpuStats = gpuStats || p.GPUStats
+	}
+	t := &Table{Title: "Processes", Sort: "cpu", Desc: true, Facets: []string{"container", "user", "group", "state"}}
+	// what tells processes apart comes first, so it fits a phone's width
+	t.Columns = []Column{{"pid", "PID", "number", "", false}, {"name", "Name", "string", "", false}, {"container", "Container", "string", "", false},
+		{"cpu", "CPU", "percent", "%", false}}
+	if gpuStats {
+		t.Columns = append(t.Columns, Column{"gpu", "GPU", "percent", "%", false})
+	}
+	t.Columns = append(t.Columns, Column{"rss", "Memory", "number", "MiB", false}, Column{"swap", "Swap", "number", "MiB", false},
+		Column{"read", "Read", "number", "KiB/s", false}, Column{"write", "Write", "number", "KiB/s", false})
+	if gpuOpen {
+		t.Columns = append(t.Columns, Column{"gpu_engines", "GPU engines", "string", "", false}, Column{"gpu_mem", "GPU memory", "number", "MiB", false})
+	}
+	t.Columns = append(t.Columns, Column{"threads", "Threads", "number", "", false},
+		Column{"user", "User", "string", "", false}, Column{"group", "App group", "string", "", false}, Column{"state", "State", "string", "", false},
+		Column{"uptime", "Uptime", "duration", "s", false}, Column{"ppid", "PPID", "number", "", false}, Column{"cmd", "Command", "string", "", true})
 	for _, p := range snap {
 		cmd := strings.TrimSpace(strings.ReplaceAll(readFile(filepath.Join(collectors.ProcRoot, strconv.Itoa(p.PID), "cmdline")), "\x00", " "))
 		if cmd == "" {
@@ -203,8 +231,15 @@ func processes() (*Table, error) {
 		if c == "" {
 			c = hostContainer
 		}
-		t.Rows = append(t.Rows, []any{p.PID, p.Name, c, round(p.CPU, 2), round(p.RSS, 1), round(p.Swap, 1),
-			round(p.ReadKBs, 1), round(p.WriteKBs, 1), p.Threads, p.User, p.Group, p.State, int64(p.Uptime), p.PPID, cmd})
+		row := []any{p.PID, p.Name, c, round(p.CPU, 2)}
+		if gpuStats {
+			row = append(row, round(p.GPU, 2))
+		}
+		row = append(row, round(p.RSS, 1), round(p.Swap, 1), round(p.ReadKBs, 1), round(p.WriteKBs, 1))
+		if gpuOpen {
+			row = append(row, p.GPUEngines, round(p.GPUMem, 1))
+		}
+		t.Rows = append(t.Rows, append(row, p.Threads, p.User, p.Group, p.State, int64(p.Uptime), p.PPID, cmd))
 	}
 	return t, nil
 }
