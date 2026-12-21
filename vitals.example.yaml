@@ -122,6 +122,12 @@ collectors:
   #    server: 1.1.1.1:53
   #    domains: [example.com, example.org]
 
+# The Logs page reads the systemd journal, every text log it finds under
+# /var/log, and each container's logs through the Docker or Podman API.
+logs:
+  files: []                    # more files, directories or globs, e.g. [/opt/app/logs, /srv/*/log/*.log]
+  max_scan: 250000             # the most entries one query reads
+
 # External plugins: Netdata's collectors (go.d, python.d, charts.d, ebpf,
 # systemd-journal, network-viewer...) and any program that speaks Netdata's
 # plugins.d protocol on stdout. Their charts, alert variables, functions,

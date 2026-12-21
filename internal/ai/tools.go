@@ -395,7 +395,10 @@ func allTools() []*Tool {
 		{
 			Name: "run_function",
 			Description: "Run a live function on a node and read its table, e.g. 'processes' (every process with CPU, memory, swap, disk read and write per second, " +
-				"and the container it runs in), 'network-connections', 'logs' (with args like {\"query\":\"error\"}), 'systemd-services', 'mount-points'. Read-only. " +
+				"and the container it runs in), 'network-connections', 'logs', 'systemd-services', 'mount-points'. Read-only. " +
+				"logs reads one source at a time, newest first, and lists the node's sources in log_sources: the systemd journal, log files ('file:/var/log/messages') " +
+				"and container logs ('docker' for all containers, 'docker:<name>' for one); args like {\"source\":\"docker:frigate\",\"after\":\"-3600\",\"query\":\"error\"}, " +
+				"and {\"PRIORITY\":\"0,1,2,3\"} for errors and worse; facets_top counts entries by field (priority, container, unit...) over the whole range. " +
 				"Rows are sorted (largest first for numbers) and capped; totals_all_rows sums the measured columns over every row. To find what uses CPU, disk or memory, " +
 				"sort processes by 'cpu', 'read', 'write', 'rss' or 'swap'.",
 			Properties: map[string]any{
@@ -1126,6 +1129,9 @@ func compactFunction(raw []byte, limit int, sortBy string) (any, error) {
 			if s, ok := v.(string); ok && len(s) > 160 {
 				v = s[:160] + "…"
 			}
+			if m, ok := v.(map[string]any); ok && c.typ == "detail" {
+				v = compactDetail(m, t)
+			}
 			o[c.key] = v
 		}
 		out = append(out, o)
@@ -1140,10 +1146,118 @@ func compactFunction(raw []byte, limit int, sortBy string) (any, error) {
 	if len(totals) > 0 && len(t.rows) > 0 {
 		res["totals_all_rows"] = totals
 	}
-	for _, k := range []string{"help", "status", "errorMessage", "error_message"} {
+	for _, k := range []string{"help", "status", "errorMessage", "error_message", "info"} {
 		if v, ok := r[k]; ok && v != "" {
 			res[k] = v
 		}
 	}
+	if lg, ok := r["logs"].(map[string]any); ok {
+		compactLogs(lg, res)
+	}
 	return res, nil
+}
+
+// compactLogs adds what the log explorer said besides its rows: the source
+// read, the other sources (files, containers, the journal) and the most
+// frequent values of each facet over every matching entry.
+func compactLogs(lg map[string]any, res map[string]any) {
+	if v, ok := lg["source"].(string); ok && v != "" {
+		res["log_source"] = v
+	}
+	if srcs, ok := lg["sources"].([]any); ok {
+		var ids []string
+		for _, s := range srcs {
+			if m, ok := s.(map[string]any); ok {
+				if id, ok := m["id"].(string); ok {
+					ids = append(ids, id)
+				}
+			}
+		}
+		if len(ids) > 80 {
+			ids = append(ids[:80], fmt.Sprintf("… %d more", len(ids)-80))
+		}
+		res["log_sources"] = ids
+	}
+	if items, ok := lg["items"].(map[string]any); ok {
+		res["entries_matched"] = items["matched"]
+	}
+	if p, ok := lg["partial"].(bool); ok && p {
+		res["partial"] = "the range has more entries than one query reads; narrow it to see older ones"
+	}
+	facets, _ := lg["facets"].([]any)
+	top := map[string]map[string]any{}
+	for _, f := range facets {
+		fm, _ := f.(map[string]any)
+		id, _ := fm["id"].(string)
+		opts, _ := fm["options"].([]any)
+		if id == "" || len(opts) == 0 {
+			continue
+		}
+		type opt struct {
+			name  string
+			count float64
+		}
+		var vals []opt
+		for _, o := range opts {
+			om, _ := o.(map[string]any)
+			c, _ := om["count"].(float64)
+			n, _ := om["name"].(string)
+			if n == "" {
+				n, _ = om["id"].(string)
+			}
+			if c > 0 {
+				vals = append(vals, opt{n, c})
+			}
+		}
+		sort.Slice(vals, func(i, j int) bool { return vals[i].count > vals[j].count })
+		m := map[string]any{}
+		for i, o := range vals {
+			if i == 8 {
+				m["(others)"] = len(vals) - 8
+				break
+			}
+			m[o.name] = o.count
+		}
+		if len(m) > 0 {
+			top[id] = m
+		}
+		if len(top) == 12 {
+			break
+		}
+	}
+	if len(top) > 0 {
+		res["facets_top"] = top
+	}
+}
+
+// compactDetail keeps the telling fields of a row's detail (a log entry's
+// fields): not those already in columns, nor the journal's bookkeeping, each
+// value cut short, at most 12.
+func compactDetail(m map[string]any, t *fnTable) map[string]any {
+	shown := map[string]bool{}
+	for _, c := range t.cols {
+		shown[c.key] = true
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if shown[k] || strings.HasPrefix(k, "__") || strings.HasPrefix(k, "_SOURCE_") || strings.HasPrefix(k, "_CAP_") ||
+			k == "_BOOT_ID" || k == "_MACHINE_ID" || k == "_STREAM_ID" || k == "_SYSTEMD_INVOCATION_ID" || k == "INVOCATION_ID" ||
+			k == "SYSLOG_TIMESTAMP" || k == "SYSLOG_RAW" || k == "CODE_LINE" || k == "_SELINUX_CONTEXT" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := map[string]any{}
+	for _, k := range keys {
+		if len(out) == 12 {
+			break
+		}
+		v := m[k]
+		if s, ok := v.(string); ok && len(s) > 80 {
+			v = s[:80] + "…"
+		}
+		out[k] = v
+	}
+	return out
 }

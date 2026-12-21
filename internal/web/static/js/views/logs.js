@@ -32,7 +32,7 @@ export default function logsView(root, params) {
     let list = [];
     try { list = (await api('functions?' + qs({ host })) || []).filter(f => f.name === 'logs' || (f.tags || '').includes('logs')); }
     catch (e) { body.replaceChildren(h('div', { class: 'card empty' }, h('b', null, 'Logs unavailable on ' + nodeName(host)), e.message)); return; }
-    if (!list.length) { body.replaceChildren(h('div', { class: 'card empty' }, h('b', null, 'No logs on ' + nodeName(host)), 'This node has no systemd journal, readable log file or log function.')); return; }
+    if (!list.length) { body.replaceChildren(h('div', { class: 'card empty' }, h('b', null, 'No logs on ' + nodeName(host)), 'Vitals found no systemd journal, text logs under /var/log, container logs or log function here. In Docker, mount the host\'s /var/log at /host/var/log and the Docker socket (see compose.yaml); logs kept elsewhere can be added with VITALS_LOG_PATHS.')); return; }
     if (!list.find(f => f.name === fname)) fname = list[0].name;
     fnSel.replaceChildren(...list.map(f => h('option', { value: f.name, selected: f.name === fname }, f.title + (f.source && f.source !== 'built-in' ? ' · ' + f.source : ''))));
     fnLabel.classList.toggle('hidden', list.length < 2);
@@ -59,7 +59,7 @@ export function logExplorer(el, { host, fname }) {
     source: '', range: 3600, after: 0, before: 0, // absolute after/before when zoomed
     query: '', filters: {}, histogram: 'PRIORITY', live: false,
   };
-  let info = null, rows = [], gen = 0, liveTimer = null, fullTimer = null, open = new Set(), facetQuery = '', expanded = new Set(['PRIORITY', 'SYSLOG_IDENTIFIER', '_SYSTEMD_UNIT']);
+  let info = null, rows = [], gen = 0, liveTimer = null, fullTimer = null, open = new Set(), facetQuery = '', expanded = new Set(['PRIORITY', 'SYSLOG_IDENTIFIER', '_SYSTEMD_UNIT', 'CONTAINER_NAME']);
   let more = true, busy = false;
   const tip = floatTip();
 

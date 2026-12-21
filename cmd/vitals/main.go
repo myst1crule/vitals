@@ -246,6 +246,7 @@ func run(cfg *config.Config, cfgPath string) {
 	}
 	runner.Start(ctx, collectors.NewAnomaly(eng), time.Second)
 	functions.LogFiles = cfg.Logs.Files
+	functions.HostRoot = hostPrefix // in a container, the host's logs are mounted under /host
 	if cfg.Logs.MaxScan > 0 {
 		functions.MaxLogScan = cfg.Logs.MaxScan
 	}

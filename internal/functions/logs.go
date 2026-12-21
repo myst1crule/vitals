@@ -5,11 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -24,8 +24,8 @@ import (
 // the number of matching entries), a histogram, and pages of entries
 // anchored on a timestamp that can be followed live.
 
-// LogFiles lists extra log files (globs) the explorer can read, besides the
-// ones it finds itself under /var/log.
+// LogFiles lists more log files, directories and globs the explorer reads,
+// besides the logs it finds itself under /var/log.
 var LogFiles []string
 
 // MaxLogScan is the most entries one query reads. Older entries in the
@@ -184,80 +184,6 @@ type logReader func(ctx context.Context, q logQuery, fn func(logEntry) bool) err
 func hasJournal() bool {
 	_, err := exec.LookPath("journalctl")
 	return err == nil
-}
-
-// logSources lists the sources this node can search.
-func logSources() []Option {
-	var out []Option
-	if hasJournal() {
-		out = append(out, Option{"journal", "systemd journal (all)"}, Option{"journal:system", "systemd journal (system)"}, Option{"journal:user", "systemd journal (users)"})
-		if st, err := os.Stat("/var/log/journal/remote"); err == nil && st.IsDir() {
-			out = append(out, Option{"journal:remote", "systemd journal (remote)"})
-		}
-	}
-	for _, f := range logFileList() {
-		out = append(out, Option{"file:" + f, filepath.Base(f) + " — " + filepath.Dir(f)})
-	}
-	return out
-}
-
-var stdLogFiles = []string{"/var/log/syslog", "/var/log/messages", "/var/log/auth.log", "/var/log/secure", "/var/log/kern.log",
-	"/var/log/daemon.log", "/var/log/cron", "/var/log/maillog", "/var/log/mail.log", "/var/log/dpkg.log", "/var/log/dnf.log",
-	"/var/log/nginx/*.log", "/var/log/apache2/*.log", "/var/log/httpd/*log", "/var/log/postgresql/*.log", "/var/log/mysql/*.log",
-	"/var/log/redis/*.log", "/var/log/haproxy.log", "/var/log/fail2ban.log", "/var/log/ufw.log", "/var/log/audit/audit.log"}
-
-func logFileList() []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, g := range append(append([]string{}, stdLogFiles...), LogFiles...) {
-		m, _ := filepath.Glob(g)
-		for _, f := range m {
-			if seen[f] {
-				continue
-			}
-			if st, err := os.Stat(f); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-				continue
-			}
-			seen[f] = true
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-func defaultLogSource() string {
-	if s := logSources(); len(s) > 0 {
-		return s[0].ID
-	}
-	return ""
-}
-
-// readerFor returns the reader of a source; a file must be one the explorer lists.
-func readerFor(src string) (logReader, error) {
-	if src == "journal" || strings.HasPrefix(src, "journal:") {
-		if !hasJournal() {
-			return nil, fmt.Errorf("journalctl is not available on this node")
-		}
-		var extra []string
-		switch src {
-		case "journal:system":
-			extra = []string{"--system"}
-		case "journal:user":
-			extra = []string{"--user"}
-		case "journal:remote":
-			extra = []string{"--directory=/var/log/journal/remote"}
-		}
-		return journalReader(extra), nil
-	}
-	if f, ok := strings.CutPrefix(src, "file:"); ok {
-		for _, l := range logFileList() {
-			if l == f {
-				return fileReader(f), nil
-			}
-		}
-		return nil, fmt.Errorf("%s is not a log file this node offers", f)
-	}
-	return nil, fmt.Errorf("unknown log source %q", src)
 }
 
 // journalCmd runs journalctl; tests replace it.
@@ -526,6 +452,10 @@ func set(m map[string]string, k, v string) {
 	}
 }
 
+// guessPriority reads the level a line names near its start; a line that
+// names none but reports a failure the kernel or a service is known to log
+// without one (an OOM kill, an I/O error, "failed", "denied") is an error or
+// a warning, other lines info.
 func guessPriority(msg string) string {
 	head := msg
 	if len(head) > 120 {
@@ -534,8 +464,25 @@ func guessPriority(msg string) string {
 	if m := reLevel.FindStringSubmatch(head); m != nil {
 		return levelPrio[strings.ToLower(m[1])]
 	}
+	if len(msg) > 400 {
+		msg = msg[:400]
+	}
+	switch {
+	case reProblem.MatchString(msg):
+		return "3"
+	case reTrouble.MatchString(msg):
+		return "4"
+	}
 	return "6"
 }
+
+var (
+	reProblem = regexp.MustCompile(`(?i)out of memory|oom-kill|killed process|segfault|general protection|i/o error|` +
+		`call trace|kernel panic|\boops\b|blocked for more than|hung_task|medium error|unrecovered read|uncorrectable|` +
+		`ata\d+.*(exception|failed command)|raid\d*.*(fail|degraded)|md\d+.*(fail|degraded)|disk failure|traceback \(most recent call last\)|panic:`)
+	reTrouble = regexp.MustCompile(`(?i)\bfail(ed|ure|ing|s)?\b|\bdenied\b|\brefused\b|\btimed out\b|\btimeout\b|\bunreachable\b|` +
+		`\bunable to\b|\bcannot\b|\bcan't\b|\bcould not\b|\bno space left\b|\bdisk full\b|\bexception\b|\bnot responding\b|\breset\b.*\blink\b`)
+)
 
 // json reads a JSON log line (one object per line).
 func (p *lineParser) json(line string, e *logEntry) bool {
@@ -633,11 +580,12 @@ func parseAnyTime(s string, year int) int64 {
 var noFacet = map[string]bool{"MESSAGE": true, "_SOURCE_REALTIME_TIMESTAMP": true, "_SOURCE_MONOTONIC_TIMESTAMP": true, "_PID": true,
 	"_CMDLINE": true, "_CAP_EFFECTIVE": true, "SYSLOG_TIMESTAMP": true, "SYSLOG_RAW": true, "CODE_LINE": true, "_STREAM_ID": true,
 	"INVOCATION_ID": true, "_SYSTEMD_INVOCATION_ID": true, "TID": true, "_TID": true, "SYSLOG_PID": true,
-	"URL": true, "BYTES": true, "REFERER": true, "USER_AGENT": true, "CLIENT": true, "_AUDIT_SESSION": true, "N_RESTARTS": true}
+	"URL": true, "BYTES": true, "REFERER": true, "USER_AGENT": true, "CLIENT": true, "_AUDIT_SESSION": true, "N_RESTARTS": true,
+	"CONTAINER_ID": true}
 
 // facets shown first, in this order
 var facetOrder = []string{"PRIORITY", "SYSLOG_IDENTIFIER", "_SYSTEMD_UNIT", "_SYSTEMD_USER_UNIT", "UNIT", "USER_UNIT", "_HOSTNAME",
-	"_TRANSPORT", "_COMM", "_EXE", "_UID", "_GID", "SYSLOG_FACILITY", "CONTAINER_NAME", "IMAGE_NAME", "STATUS_CLASS", "STATUS", "METHOD",
+	"_TRANSPORT", "_COMM", "_EXE", "_UID", "_GID", "SYSLOG_FACILITY", "CONTAINER_NAME", "IMAGE_NAME", "STREAM", "STATUS_CLASS", "STATUS", "METHOD",
 	"ERRNO", "_BOOT_ID", "_SYSTEMD_SLICE", "_NAMESPACE", "_RUNTIME_SCOPE"}
 
 const maxFacetValues = 300
@@ -819,6 +767,18 @@ func runLogs(ctx context.Context, q logQuery, read logReader) (*Table, error) {
 		}
 		return true
 	})
+	if errors.Is(err, errPartial) {
+		info.Partial = true // the UI says so; the other errors stay
+		var rest []error
+		if j, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range j.Unwrap() {
+				if e != errPartial {
+					rest = append(rest, e)
+				}
+			}
+		}
+		err = errors.Join(rest...)
+	}
 	if err != nil && info.Items.Evaluated == 0 {
 		return nil, err
 	}
@@ -986,7 +946,7 @@ func buildHistogram(hist map[string][]int64, field string, start, step int64, nb
 var facetNames = map[string]string{"PRIORITY": "Priority", "SYSLOG_IDENTIFIER": "Syslog identifier", "_SYSTEMD_UNIT": "Unit",
 	"_SYSTEMD_USER_UNIT": "User unit", "UNIT": "Unit acted on", "USER_UNIT": "User unit acted on", "_HOSTNAME": "Host",
 	"_TRANSPORT": "Transport", "_COMM": "Command", "_EXE": "Executable", "_UID": "User", "_GID": "Group", "SYSLOG_FACILITY": "Facility",
-	"CONTAINER_NAME": "Container", "IMAGE_NAME": "Image", "STATUS_CLASS": "Status class", "STATUS": "HTTP status", "METHOD": "Method",
+	"CONTAINER_NAME": "Container", "IMAGE_NAME": "Image", "STREAM": "Stream", "STATUS_CLASS": "Status class", "STATUS": "HTTP status", "METHOD": "Method",
 	"ERRNO": "Error number", "_BOOT_ID": "Boot", "_SYSTEMD_SLICE": "Slice", "_NAMESPACE": "Namespace", "_RUNTIME_SCOPE": "Scope",
 	"_AUDIT_LOGINUID": "Login user", "_SYSTEMD_OWNER_UID": "Owner user", "OBJECT_UID": "Object user"}
 
@@ -1065,7 +1025,7 @@ func logs(args map[string]string) (*Table, error) {
 	q := parseLogQuery(args, time.Now())
 	sources := logSources()
 	if len(sources) == 0 {
-		return nil, fmt.Errorf("no systemd journal or log file is available on this node")
+		return nil, fmt.Errorf("no systemd journal, log file or container logs are available on this node")
 	}
 	if q.source == "" {
 		q.source = sources[0].ID

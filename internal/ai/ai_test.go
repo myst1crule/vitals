@@ -338,3 +338,50 @@ func TestCompactFunctionProcesses(t *testing.T) {
 		t.Fatalf("netdata table: %v", v)
 	}
 }
+
+func TestCompactFunctionLogs(t *testing.T) {
+	fields := map[string]any{"MESSAGE": "camera1: ffmpeg exited", "PRIORITY": "3", "CONTAINER_NAME": "frigate", "STREAM": "stderr",
+		"__REALTIME_TIMESTAMP": "1", "_BOOT_ID": "b", "LONG": strings.Repeat("x", 300)}
+	tab := map[string]any{
+		"title": "Logs", "sort": "timestamp", "desc": true,
+		"columns": []any{
+			map[string]any{"key": "timestamp", "label": "Time", "type": "time"},
+			map[string]any{"key": "PRIORITY", "label": "Priority", "type": "status"},
+			map[string]any{"key": "SYSLOG_IDENTIFIER", "label": "Source", "type": "string"},
+			map[string]any{"key": "MESSAGE", "label": "Message", "type": "string"},
+			map[string]any{"key": "fields", "label": "Fields", "type": "detail"},
+		},
+		"rows": []any{[]any{1700000000.5, "error", "frigate", "camera1: ffmpeg exited", fields}},
+		"logs": map[string]any{
+			"source":  "docker:frigate",
+			"sources": []any{map[string]any{"id": "file:/var/log/messages", "name": "messages"}, map[string]any{"id": "docker", "name": "All containers"}, map[string]any{"id": "docker:frigate", "name": "frigate"}},
+			"items":   map[string]any{"matched": 812.0},
+			"partial": true,
+			"facets": []any{map[string]any{"id": "CONTAINER_NAME", "name": "Container", "options": []any{
+				map[string]any{"id": "web", "name": "web", "count": 5.0}, map[string]any{"id": "frigate", "name": "frigate", "count": 807.0}, map[string]any{"id": "x", "name": "x", "count": 0.0}}}},
+		},
+	}
+	raw, _ := json.Marshal(tab)
+	v, err := compactFunction(raw, 40, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := v.(map[string]any)
+	if res["log_source"] != "docker:frigate" || res["entries_matched"] != 812.0 || res["partial"] == nil {
+		t.Fatalf("%v", res)
+	}
+	if srcs := res["log_sources"].([]string); len(srcs) != 3 || srcs[1] != "docker" {
+		t.Fatalf("sources %v", srcs)
+	}
+	top := res["facets_top"].(map[string]map[string]any)["CONTAINER_NAME"]
+	if top["frigate"] != 807.0 || top["web"] != 5.0 || top["x"] != nil {
+		t.Fatalf("facet %v", top)
+	}
+	d := res["rows"].([]map[string]any)[0]["fields"].(map[string]any)
+	if d["CONTAINER_NAME"] != "frigate" || d["STREAM"] != "stderr" || d["MESSAGE"] != nil || d["__REALTIME_TIMESTAMP"] != nil || d["_BOOT_ID"] != nil {
+		t.Fatalf("detail %v", d)
+	}
+	if l := d["LONG"].(string); len(l) > 90 {
+		t.Fatalf("long value kept: %d", len(l))
+	}
+}

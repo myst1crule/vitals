@@ -27,8 +27,12 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /etc/os-release:/host/etc/os-release:ro
-      # Container names on the cgroup charts. This gives Vitals the Docker API;
-      # remove the line if you don't need the names.
+      # The host's logs, for the Logs page. Vitals finds the text logs in it
+      # (syslog, messages, kern.log, app logs...) wherever they are below it.
+      - /var/log:/host/var/log:ro
+      # Container names on the cgroup charts, and each container's logs on
+      # the Logs page. This gives Vitals the Docker API; remove the line if
+      # you don't need them.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - vitals-data:/var/lib/vitals
       # Your own configuration and alerts: create the file or directory, then
@@ -58,6 +62,12 @@ services:
       # Netdata's API on Netdata's port, ":19999", for tools that expect
       # Netdata. It is always on the dashboard port under /netdata/ too.
       VITALS_NETDATA_API_LISTEN: ""
+      # More logs for the Logs page, outside /var/log: files, directories or
+      # globs, separated by commas, as the host names them, such as
+      # "/volume1/apps/myapp/logs,/opt/app/*.log". Mount each one at the same
+      # path under /host in volumes above, for example
+      # /volume1/apps/myapp/logs:/host/volume1/apps/myapp/logs:ro.
+      VITALS_LOG_PATHS: ""
       # The AI assistant's Anthropic API key. It can also be set in the
       # dashboard, under Settings -> AI.
       ANTHROPIC_API_KEY: ""

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -175,6 +176,10 @@ func (c *Config) applyEnv() {
 	}
 	if v := os.Getenv("VITALS_STREAM_API_KEY"); v != "" {
 		c.Stream.APIKey = v
+	}
+	// more log files, directories or globs, separated by commas or spaces
+	if v := os.Getenv("VITALS_LOG_PATHS"); v != "" {
+		c.Logs.Files = append(c.Logs.Files, strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) })...)
 	}
 }
 

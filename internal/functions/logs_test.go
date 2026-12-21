@@ -153,7 +153,7 @@ func TestLogLineFormats(t *testing.T) {
 		want  map[string]string
 		hasTS bool
 	}{
-		{"Mar 10 11:59:01 web1 sshd[812]: Failed password for invalid user admin", map[string]string{"_HOSTNAME": "web1", "SYSLOG_IDENTIFIER": "sshd", "_PID": "812", "PRIORITY": "6", "MESSAGE": "Failed password for invalid user admin"}, true},
+		{"Mar 10 11:59:01 web1 sshd[812]: Failed password for invalid user admin", map[string]string{"_HOSTNAME": "web1", "SYSLOG_IDENTIFIER": "sshd", "_PID": "812", "PRIORITY": "4", "MESSAGE": "Failed password for invalid user admin"}, true},
 		{"2024-03-10T11:59:01.123456+00:00 db1 postgres[99]: ERROR: deadlock detected", map[string]string{"_HOSTNAME": "db1", "SYSLOG_IDENTIFIER": "postgres", "PRIORITY": "3"}, true},
 		{"<34>1 2024-03-10T11:00:00Z host1 su - ID47 - 'su root' failed", map[string]string{"PRIORITY": "2", "SYSLOG_FACILITY": "4", "SYSLOG_IDENTIFIER": "su", "SYSLOG_MSGID": "ID47", "MESSAGE": "'su root' failed"}, true},
 		{`10.0.0.5 - bob [10/Mar/2024:11:58:00 +0000] "GET /api/x HTTP/1.1" 502 120 "-" "curl/8"`, map[string]string{"CLIENT": "10.0.0.5", "USER": "bob", "METHOD": "GET", "STATUS": "502", "STATUS_CLASS": "5xx", "PRIORITY": "3", "USER_AGENT": "curl/8"}, true},
@@ -161,6 +161,12 @@ func TestLogLineFormats(t *testing.T) {
 		{`time=2024-03-10T11:56:00Z level=error msg="disk full" component=store`, map[string]string{"PRIORITY": "3", "MESSAGE": "disk full", "SYSLOG_IDENTIFIER": "store"}, true},
 		{"2024-03-10 11:55:00,123 WARNING worker stalled", map[string]string{"PRIORITY": "4", "MESSAGE": "WARNING worker stalled"}, true},
 		{"    at com.example.Foo(Foo.java:12)", map[string]string{"PRIORITY": "6"}, false},
+		// no level named: known failures still stand out
+		{"Mar 10 11:54:00 nas kernel: Out of memory: Killed process 4242 (ffmpeg)", map[string]string{"PRIORITY": "3", "SYSLOG_IDENTIFIER": "kernel"}, true},
+		{"Mar 10 11:53:00 nas kernel: blk_update_request: I/O error, dev sdb, sector 1234", map[string]string{"PRIORITY": "3"}, true},
+		{"Mar 10 11:52:00 nas smbd[90]: connection refused", map[string]string{"PRIORITY": "4"}, true},
+		{"Mar 10 11:51:00 nas kernel: md0: resync done", map[string]string{"PRIORITY": "6"}, true},
+		{"Mar 10 11:50:00 nas app[9]: failover of node b complete", map[string]string{"PRIORITY": "6"}, true},
 	}
 	for _, c := range cases {
 		e := p.parse(c.line)

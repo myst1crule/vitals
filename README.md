@@ -21,7 +21,7 @@ Real-time infrastructure monitoring with every feature included: per-second metr
 | Mobile push | Install the dashboard as an app on a phone, tablet or desktop and get alerts as push notifications, with no app store and no relay service in between. Per device: all alerts, critical only or paused, and which nodes. See [Mobile push](#mobile-push). |
 | Custom dashboards | Unlimited, shared, with chart, number and text tiles; pin any chart from anywhere. |
 | Multi-node views | Every chart can aggregate any set of nodes, grouped by dimension, node or instance. |
-| Functions | Live process table, network connections, systemd journal / syslog search, systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
+| Functions | Live process table, network connections, log search (systemd journal, the log files it finds, container logs), systemd services and mount points, plus every function a plugin offers (database top queries, deadlocks...), on any node, including through parents. |
 | Access control | Users with roles (viewer, manager, admin), API tokens, anonymous read-only mode, audit log of every change. |
 | Netdata collectors | Netdata's own plugins (go.d with its 100+ modules, python.d, charts.d, ebpf, systemd-journal, network-viewer, custom `*.plugin`) run unmodified, with their functions, virtual nodes and collector jobs. See [Netdata collectors](#netdata-collectors). |
 | Netdata API | Netdata's agent API (`/api/v1`, `/api/v2`, `/api/v3`), so scripts, Home Assistant's Netdata integration, Nagios/Zabbix checks, badges and Prometheus scrapes written for Netdata work unchanged. See [Netdata API](#netdata-api). |
@@ -76,7 +76,8 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /etc/os-release:/host/etc/os-release:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro   # container names (gives Vitals the Docker API)
+      - /var/log:/host/var/log:ro                      # the host's logs, for the Logs page
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # container names and logs (gives Vitals the Docker API)
       - vitals-data:/var/lib/vitals
       # - ./vitals.yaml:/etc/vitals/vitals.yaml:ro     # your own configuration
       # - ./health.d:/etc/vitals/health.d:ro           # your own alerts
@@ -87,6 +88,7 @@ services:
       VITALS_STREAM_DESTINATION: ""   # a parent to stream to, such as "192.168.1.10:19990" (several: space separated)
       VITALS_STREAM_API_KEY: ""       # the key that parent accepts
       VITALS_NETDATA_API_LISTEN: ""   # ":19999" serves Netdata's API on Netdata's port
+      VITALS_LOG_PATHS: ""            # more log files, directories or globs, comma separated (mount them under /host)
       ANTHROPIC_API_KEY: ""           # the AI assistant's key (or set it in Settings → AI)
 
 volumes:
@@ -155,6 +157,7 @@ Without `-config`, `/etc/vitals/vitals.yaml` is used if it exists.
 - **Anomaly ribbon.** The thin purple lane above every plot shows how much of that chart was flagged anomalous at each moment.
 - **Shift+drag** highlights an interval on every chart. The Anomalies page ranks metrics by anomaly rate inside it; Correlations ranks the metrics that changed most compared to the period before it.
 - **Metrics** groups every chart by section and family with a filterable table of contents. With "All nodes" selected, each chart aggregates the same metric across nodes; switch its grouping to *by node* or *by instance* to compare them.
+- **Logs** searches the systemd journal, every text log under `/var/log` (Vitals looks through the whole directory rather than a list of names, so unusual names and subdirectories are found too; rotated, compressed and binary files are skipped), and each container's logs through the Docker or Podman API, wherever the engine keeps them (one container, or all of them merged). Filter by priority, container, unit or any field, search the text, zoom on the histogram, or follow live. Logs elsewhere are added with `logs.files` in the config file or `VITALS_LOG_PATHS` in Docker (mount them under `/host`). A line's own level (`ERROR`, `level=warn`, JSON `"level"`) sets its priority; a container's stderr line without one counts as *notice*.
 
 ## Streaming: parents and children
 

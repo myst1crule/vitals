@@ -607,6 +607,7 @@ type dockerContainer struct {
 type dockerClient struct {
 	sock   string
 	client *http.Client
+	stream *http.Client // no overall timeout, for log streams
 	mu     sync.Mutex
 	cache  map[string]dockerContainer
 	at     time.Time
@@ -618,11 +619,13 @@ func newDockerClient() *dockerClient {
 		sock = strings.TrimPrefix(v, "unix://")
 	}
 	d := &dockerClient{sock: sock}
-	d.client = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{
+	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var dl net.Dialer
 			return dl.DialContext(ctx, "unix", d.sock)
-		}}}
+		}}
+	d.client = &http.Client{Timeout: 3 * time.Second, Transport: tr}
+	d.stream = &http.Client{Transport: tr}
 	return d
 }
 
