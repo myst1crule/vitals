@@ -2,9 +2,6 @@
 # Netdata's collectors (the plugin pack):
 #
 #   docker compose -f compose.yaml -f compose.build.yaml up -d --build
-#
-# NETDATA_PLUGINS in .env picks the collectors: "all", or a list such as
-# "go.d,python.d". Empty: Vitals' own collectors only.
 
 services:
   vitals:
@@ -12,4 +9,6 @@ services:
     build:
       context: .
       args:
-        NETDATA_PLUGINS: ${NETDATA_PLUGINS:-}
+        # Netdata's collectors to include: "all", or a list such as
+        # "go.d,python.d". Empty: Vitals' own collectors only.
+        NETDATA_PLUGINS: ""

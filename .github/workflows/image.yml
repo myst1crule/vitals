@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "compose*.yaml"]
   workflow_dispatch:
 
 permissions:

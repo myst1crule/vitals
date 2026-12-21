@@ -1,21 +1,17 @@
 # Vitals with Docker Compose, monitoring the machine it runs on. Paste it into
-# Portainer (Stacks -> Add stack -> Web editor) or run it with
+# Portainer (Stacks -> Add stack -> Web editor), or run docker compose up -d
+# next to it. The dashboard is on http://<host>:19990/; the admin password is
+# in the container's log at first start (docker compose logs vitals).
 #
-#   docker compose up -d                 start (pulls the image)
-#   docker compose logs vitals           the admin password is printed at first start
-#   docker compose pull && docker compose up -d     update
-#
-# The image is built from this repository for x86-64 and 64-bit ARM on every
-# change. To build it yourself instead, for example with Netdata's
-# collectors, see compose.build.yaml.
-#
-# The dashboard is on http://<host>:19990/. Settings below that read ${...} come
-# from a .env file next to this one, or Portainer's environment variables;
-# they can all stay unset.
+# Every setting is in this file: change the values in place. An empty value
+# leaves the setting off. To build the image yourself, for example with
+# Netdata's collectors, see compose.build.yaml.
 
 services:
   vitals:
-    image: ${VITALS_IMAGE:-ghcr.io/myst1crule/vitals:latest}
+    # latest follows every change. To stay on one build, use
+    # sha-<the commit's first 7 characters> in place of latest.
+    image: ghcr.io/myst1crule/vitals:latest
     container_name: vitals
     restart: unless-stopped
 
@@ -43,14 +39,19 @@ services:
       # - ./netdata:/opt/vitals/netdata/etc/netdata     # Netdata collector jobs (go.d/*.conf...)
 
     environment:
-      # Stream to one or more parents (streaming in the README).
-      VITALS_STREAM_DESTINATION: ${VITALS_STREAM_DESTINATION:-}
-      VITALS_STREAM_API_KEY: ${VITALS_STREAM_API_KEY:-}
-      # Netdata's API on Netdata's port, such as ":19999", for tools that
-      # expect Netdata. It is always on the dashboard port under /netdata/.
-      VITALS_NETDATA_API_LISTEN: ${VITALS_NETDATA_API_LISTEN:-}
-      # The AI assistant's key; it can also be set in Settings -> AI.
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # This node's name on the dashboard. Empty: the host's name.
+      VITALS_HOSTNAME: ""
+      # Stream to a parent: its address, such as "192.168.1.10:19990" (several
+      # parents: space separated, in order of preference), and the key the
+      # parent accepts. Empty: this node stands alone.
+      VITALS_STREAM_DESTINATION: ""
+      VITALS_STREAM_API_KEY: ""
+      # Netdata's API on Netdata's port, ":19999", for tools that expect
+      # Netdata. It is always on the dashboard port under /netdata/ too.
+      VITALS_NETDATA_API_LISTEN: ""
+      # The AI assistant's Anthropic API key. It can also be set in the
+      # dashboard, under Settings -> AI.
+      ANTHROPIC_API_KEY: ""
 
 volumes:
   vitals-data:

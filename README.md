@@ -59,12 +59,12 @@ Config lives in `/etc/vitals/vitals.yaml` (start from [`vitals.example.yaml`](vi
 
 ### Docker
 
-Ready-made images for x86-64 and 64-bit ARM (Raspberry Pi with a 64-bit OS, ARM servers) are published as `ghcr.io/myst1crule/vitals`, rebuilt on every change. [`compose.yaml`](compose.yaml) runs one that monitors the machine Docker runs on:
+Ready-made images for x86-64 and 64-bit ARM (Raspberry Pi with a 64-bit OS, ARM servers) are published as `ghcr.io/myst1crule/vitals`, rebuilt on every change. [`compose.yaml`](compose.yaml) runs one that monitors the machine Docker runs on. Every setting is in the file: change the values in place, and leave a value empty to keep that setting off.
 
 ```yaml
 services:
   vitals:
-    image: ${VITALS_IMAGE:-ghcr.io/myst1crule/vitals:latest}
+    image: ghcr.io/myst1crule/vitals:latest   # or sha-<commit> to stay on one build
     container_name: vitals
     restart: unless-stopped
     network_mode: host      # the host's network, processes and hostname,
@@ -82,10 +82,11 @@ services:
       # - ./health.d:/etc/vitals/health.d:ro           # your own alerts
       # - ./netdata:/opt/vitals/netdata/etc/netdata    # Netdata collector jobs
     environment:
-      VITALS_STREAM_DESTINATION: ${VITALS_STREAM_DESTINATION:-}
-      VITALS_STREAM_API_KEY: ${VITALS_STREAM_API_KEY:-}
-      VITALS_NETDATA_API_LISTEN: ${VITALS_NETDATA_API_LISTEN:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      VITALS_HOSTNAME: ""             # this node's name; empty: the host's name
+      VITALS_STREAM_DESTINATION: ""   # a parent to stream to, such as "192.168.1.10:19990" (several: space separated)
+      VITALS_STREAM_API_KEY: ""       # the key that parent accepts
+      VITALS_NETDATA_API_LISTEN: ""   # ":19999" serves Netdata's API on Netdata's port
+      ANTHROPIC_API_KEY: ""           # the AI assistant's key (or set it in Settings → AI)
 
 volumes:
   vitals-data:
@@ -97,28 +98,15 @@ docker compose logs vitals                     # shows the admin password at fir
 docker compose pull && docker compose up -d    # update
 ```
 
-All settings are optional. Put them in a `.env` file next to `compose.yaml` (or Portainer's environment variables), so the file itself never needs editing:
+**Portainer.** *Stacks → Add stack → Web editor*: paste `compose.yaml`, fill in any values, and deploy. To update, use *Update the stack* with *Re-pull image and redeploy* turned on. Portainer needs a standalone Docker environment, not Swarm, for the host network and process settings. Bind mounts need full paths on the host, such as `/opt/vitals/vitals.yaml:/etc/vitals/vitals.yaml:ro`.
 
-```sh
-# .env
-VITALS_STREAM_DESTINATION=parent.example:19990 # stream to a parent (several: space separated)
-VITALS_STREAM_API_KEY=a-long-random-key
-VITALS_NETDATA_API_LISTEN=:19999               # Netdata's API on Netdata's port
-ANTHROPIC_API_KEY=sk-ant-...                   # the AI assistant (or set it in Settings → AI)
-VITALS_IMAGE=ghcr.io/myst1crule/vitals:sha-<commit>  # pin a build; release tags vX.Y.Z also publish X.Y.Z and X.Y
-```
-
-**Portainer.** *Stacks → Add stack → Web editor*: paste `compose.yaml`, add any of the settings above under *Environment variables*, and deploy. To update, use *Update the stack* with *Re-pull image and redeploy* turned on. Portainer needs a standalone Docker environment, not Swarm, for the host network and process settings. Bind mounts need full paths on the host, such as `/opt/vitals/vitals.yaml:/etc/vitals/vitals.yaml:ro`.
-
-**While the image is private** (packages of private repositories are), Docker needs a GitHub sign-in to pull it. Create a [classic personal access token](https://github.com/settings/tokens/new?scopes=read:packages) with only `read:packages`, then `docker login ghcr.io -u <github user>` with the token as the password; in Portainer, add it under *Registries → Add registry → Custom registry* (URL `ghcr.io`, authentication on). Making the package public under *Package settings* on GitHub removes the need.
-
-**Building it yourself**, for example with Netdata's collectors (the plugin pack), uses [`compose.build.yaml`](compose.build.yaml) on top, from a clone of this repository. `NETDATA_PLUGINS` in `.env` picks them (`all`, or a list such as `go.d,python.d`):
+**Building it yourself**, for example with Netdata's collectors (the plugin pack), uses [`compose.build.yaml`](compose.build.yaml) on top, from a clone of this repository. Its `NETDATA_PLUGINS` value picks the collectors (`all`, or a list such as `go.d,python.d`):
 
 ```sh
 docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```
 
-**Configuration beyond the variables**, such as making the node a parent, goes in a config file: copy [`packaging/docker/vitals.yaml`](packaging/docker/vitals.yaml) (it points the collectors at the host's `/proc` and `/sys`) to `./vitals.yaml`, add your settings and uncomment its line in `compose.yaml`:
+**Configuration beyond these settings**, such as making the node a parent, goes in a config file: copy [`packaging/docker/vitals.yaml`](packaging/docker/vitals.yaml) (it points the collectors at the host's `/proc` and `/sys`) to `./vitals.yaml`, add your settings and uncomment its line in `compose.yaml`:
 
 ```yaml
 # vitals.yaml for a parent
@@ -396,7 +384,7 @@ sudo ./packaging/netdata-plugins.sh --only go.d,python.d # just these (or: sudo 
 sudo ./packaging/netdata-plugins.sh                      # all of them; add a version to pin one, e.g. v2.13.0
 ```
 
-This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, the published image has no Netdata plugins; build your own with them: set `NETDATA_PLUGINS=go.d` (or `all`) in `.env` and run `docker compose -f compose.yaml -f compose.build.yaml up -d --build` (see [Docker](#docker)), or `docker build --build-arg NETDATA_PLUGINS=go.d .`. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
+This downloads Netdata's official static build from Netdata's GitHub releases, checks its SHA-256, and unpacks the chosen plugins and their stock configuration into `/opt/vitals/netdata`, without running Netdata's installer. Vitals picks them up within a minute. Run it again to upgrade: it keeps the same plugins (`--only all` brings in the rest) and your configuration in `/opt/vitals/netdata/etc/netdata`. With Docker, the published image has no Netdata plugins; build your own with them: set `NETDATA_PLUGINS` to `go.d` (or `all`) in [`compose.build.yaml`](compose.build.yaml) and run `docker compose -f compose.yaml -f compose.build.yaml up -d --build` (see [Docker](#docker)), or `docker build --build-arg NETDATA_PLUGINS=go.d .`. Nothing from Netdata is part of Vitals itself; the plugins are GPL-3.0 software from Netdata.
 
 | Plugin | What it collects | Size |
 |---|---|---|
