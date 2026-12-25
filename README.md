@@ -172,6 +172,10 @@ CPU and GPU are separate: a process's CPU column is only its time on the CPU. A 
 
 Per-process figures need a kernel that publishes them (for Intel, Linux 5.19 or later); on older kernels the Processes table still shows which processes have the GPU open, as *open (no usage stats)*, and the card's busy and clock charts work. In Docker, the compose file's `pid: host`, `/proc` and `/sys` mounts and `SYS_PTRACE` are all it takes; the container does not need `/dev/dri`. NVIDIA's proprietary driver does not publish these statistics: use the nvidia_smi collector of Netdata's go.d plugin from the [plugin pack](#netdata-collectors), which runs NVIDIA's `nvidia-smi` tool (in Docker, through NVIDIA's container toolkit).
 
+## What Vitals costs
+
+Vitals charts its own use under **Vitals Agent** in the dashboard: *Agent CPU by process* splits the CPU of the agent and of each Netdata plugin it runs (in percent of one core, which is also how `docker stats` and Portainer count), *collector_duration* shows what each of its collectors takes, and *ml_training* the time spent training models. With no plugins, expect a few percent of one core on a small machine with a few dozen containers; most of it is reading `/proc` and the cgroup files each second, so it grows with the number of processes and containers. Netdata's plugins from the plugin pack run as separate processes and count toward the Vitals container too: go.d with many jobs can cost more than Vitals itself, and the chart shows which one it is. To compare, empty `VITALS_NETDATA_PLUGINS`, or turn single collectors off under *Settings → Plugins*.
+
 ## Streaming: parents and children
 
 On the parent:
@@ -322,7 +326,7 @@ The keys that identify this agent to the push services (VAPID) are created on fi
 
 ## Machine learning
 
-For each dimension Vitals trains a small k-means model (k=2) on six features (the value's differences, smoothed, with lagged copies) over the last `train_window` (6h by default) and retrains hourly. A sample is flagged anomalous when its distance to the nearest cluster centre reaches `threshold` (0.99) of the range of distances seen in training, i.e. it looks unlike almost anything in the recent history. Anomaly bits are stored with the samples, so anomaly rates are available at every tier and for every past window. Isolated flags are normal; real incidents show up as many metrics turning anomalous together, which the node anomaly rate and the advisor surface. Models train from the stored history, so they resume right after a restart. Set `ml.enabled: false` to turn it off.
+For each dimension Vitals trains a small k-means model (k=2) on six features (the value's differences, smoothed, with lagged copies) over the last `train_window` (6h by default), and retrains every `retrain_every` (3h; sooner while it has less history than that), training at most `train_per_second` models a second (10) so the work is spread out. A sample is flagged anomalous when its distance to the nearest cluster centre reaches `threshold` (0.99) of the range of distances seen in training, i.e. it looks unlike almost anything in the recent history. Anomaly bits are stored with the samples, so anomaly rates are available at every tier and for every past window. Isolated flags are normal; real incidents show up as many metrics turning anomalous together, which the node anomaly rate and the advisor surface. Models train from the stored history, so they resume right after a restart. Set `ml.enabled: false` to turn it off.
 
 ## AI troubleshooting and reports
 

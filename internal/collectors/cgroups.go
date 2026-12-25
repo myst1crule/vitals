@@ -26,7 +26,24 @@ type Cgroups struct {
 	docker  *dockerClient
 	every   time.Duration
 	svcSeen map[string]bool
+
+	// the cgroups found, looked for again every cgRescan, and each one's
+	// limits, read again every cgLimitsEvery: walking the whole tree and
+	// reading the limits each second was a third of the collector's work
+	found   []cgroupInfo
+	foundAt time.Time
+	limits  map[string]cgLimits
 }
+
+type cgLimits struct {
+	at            time.Time
+	cpuLimit, mem float64
+}
+
+const (
+	cgRescan      = 10 * time.Second
+	cgLimitsEvery = 30 * time.Second
+)
 
 // sharedDocker is the Docker API client of the cgroups collector and of the
 // processes function, so container names are looked up once.
@@ -262,7 +279,7 @@ type cgStats struct {
 	hasSwap                                   bool
 }
 
-func readCgroup(p string) cgStats {
+func readCgroup(p string, limits bool) cgStats {
 	var s cgStats
 	cpu := readKVFile(filepath.Join(p, "cpu.stat"))
 	if len(cpu) == 0 {
@@ -271,7 +288,9 @@ func readCgroup(p string) cgStats {
 	s.ok = true
 	s.cpuUser, s.cpuSys = cpu["user_usec"], cpu["system_usec"]
 	s.throttled, s.throttledUs, s.periods = cpu["nr_throttled"], cpu["throttled_usec"], cpu["nr_periods"]
-	if f := strings.Fields(readString(filepath.Join(p, "cpu.max"))); len(f) == 2 && f[0] != "max" && pf(f[1]) > 0 {
+	if !limits {
+		// kept from an earlier read
+	} else if f := strings.Fields(readString(filepath.Join(p, "cpu.max"))); len(f) == 2 && f[0] != "max" && pf(f[1]) > 0 {
 		s.cpuLimit = pf(f[0]) / pf(f[1])
 	}
 	if v, ok := readInt(filepath.Join(p, "memory.swap.current")); ok {
@@ -292,7 +311,9 @@ func readCgroup(p string) cgStats {
 		// right away does not count as used
 		s.mem = max(float64(v)-ms["inactive_file"], 0)
 	}
-	if mx := readString(filepath.Join(p, "memory.max")); mx != "" && mx != "max" {
+	if !limits {
+		// kept from an earlier read
+	} else if mx := readString(filepath.Join(p, "memory.max")); mx != "" && mx != "max" {
 		s.memMax = pf(mx)
 	}
 	s.anon, s.file, s.kernel = ms["anon"], ms["file"], ms["kernel"]+ms["slab"]
@@ -323,7 +344,7 @@ func readCgroup(p string) cgStats {
 }
 
 // readCgroupV1 reads one cgroup from the cgroup v1 controllers.
-func readCgroupV1(v *cgroupV1, rel string) cgStats {
+func readCgroupV1(v *cgroupV1, rel string, limits bool) cgStats {
 	s := cgStats{v1: true, pressure: map[string]float64{}}
 	if v.cpuacct != "" {
 		p := filepath.Join(v.cpuacct, rel)
@@ -339,10 +360,12 @@ func readCgroupV1(v *cgroupV1, rel string) cgStats {
 		p := filepath.Join(v.cpu, rel)
 		cs := readKVFile(filepath.Join(p, "cpu.stat"))
 		s.throttled, s.throttledUs, s.periods = cs["nr_throttled"], cs["throttled_time"]/1000, cs["nr_periods"]
-		q, ok1 := readInt(filepath.Join(p, "cpu.cfs_quota_us"))
-		per, ok2 := readInt(filepath.Join(p, "cpu.cfs_period_us"))
-		if ok1 && ok2 && q > 0 && per > 0 {
-			s.cpuLimit = float64(q) / float64(per)
+		if limits {
+			q, ok1 := readInt(filepath.Join(p, "cpu.cfs_quota_us"))
+			per, ok2 := readInt(filepath.Join(p, "cpu.cfs_period_us"))
+			if ok1 && ok2 && q > 0 && per > 0 {
+				s.cpuLimit = float64(q) / float64(per)
+			}
 		}
 	}
 	if v.memory != "" {
@@ -351,7 +374,9 @@ func readCgroupV1(v *cgroupV1, rel string) cgStats {
 			s.ok = true
 			ms := readKVFile(filepath.Join(p, "memory.stat"))
 			s.mem = max(float64(usage)-ms["total_inactive_file"], 0)
-			if lim, ok := readInt(filepath.Join(p, "memory.limit_in_bytes")); ok && lim > 0 && lim < 1<<60 {
+			if !limits {
+				// kept from an earlier read
+			} else if lim, ok := readInt(filepath.Join(p, "memory.limit_in_bytes")); ok && lim > 0 && lim < 1<<60 {
 				s.memMax = float64(lim) // larger values mean no limit
 			}
 			if sw, ok := readInt(filepath.Join(p, "memory.memsw.usage_in_bytes")); ok {
@@ -412,14 +437,51 @@ func readBlkio(path string) (r, w float64, ok bool) {
 }
 
 func (c *Cgroups) read(rel string) cgStats {
-	if c.v1 != nil {
-		return readCgroupV1(c.v1, rel)
+	if c.limits == nil {
+		c.limits = map[string]cgLimits{}
 	}
-	return readCgroup(filepath.Join(c.root, rel))
+	l, have := c.limits[rel]
+	fresh := have && time.Since(l.at) < cgLimitsEvery
+	var s cgStats
+	if c.v1 != nil {
+		s = readCgroupV1(c.v1, rel, !fresh)
+	} else {
+		s = readCgroup(filepath.Join(c.root, rel), !fresh)
+	}
+	if fresh {
+		s.cpuLimit, s.memMax = l.cpuLimit, l.mem
+	} else if s.ok {
+		c.limits[rel] = cgLimits{at: time.Now(), cpuLimit: s.cpuLimit, mem: s.memMax}
+	}
+	return s
+}
+
+// groups returns the cgroups to collect, looking for them again every
+// cgRescan (Netdata looks every 10 seconds too).
+func (c *Cgroups) groups() []cgroupInfo {
+	if c.found != nil && time.Since(c.foundAt) < cgRescan {
+		return c.found
+	}
+	c.found, c.foundAt = c.discover(), time.Now()
+	if c.found == nil {
+		c.found = []cgroupInfo{}
+	}
+	if len(c.limits) > len(c.found)*2+64 { // forget the limits of removed cgroups
+		keep := make(map[string]bool, len(c.found))
+		for _, g := range c.found {
+			keep[g.rel] = true
+		}
+		for rel := range c.limits {
+			if !keep[rel] {
+				delete(c.limits, rel)
+			}
+		}
+	}
+	return c.found
 }
 
 func (c *Cgroups) Collect(b *Batch) error {
-	groups := c.discover()
+	groups := c.groups()
 	var names map[string]dockerContainer
 	for _, g := range groups {
 		if g.ctype == "docker" {

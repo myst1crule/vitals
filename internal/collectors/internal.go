@@ -80,10 +80,11 @@ type SelfSources struct {
 	StoreErrs func() (io, fs int64)
 }
 
-// PluginState is an external plugin's availability.
+// PluginState is an external plugin's availability, and its process.
 type PluginState struct {
 	Name    string
 	Running bool
+	PID     int
 }
 
 // ExportState is an exporter's latest cycle, in samples.
@@ -157,8 +158,87 @@ func (s *Self) Collect(b *Batch) error {
 		sortStrings(cids)
 		b.Emit(s.chart("vitals.collector_duration", "Collector run time", "ms", "line", 4, dims(model.AlgAbsolute, 1, 1, cids...)), cv)
 	}
+	s.cpuByProcess(b)
+	if st := s.e.ML.Stats(); s.e.ML.Enabled() {
+		b.Emit(s.chart("vitals.ml_training", "Machine learning training time", "milliseconds/s", "line", 6, dims(model.AlgIncremental, 1, 1000, "training")),
+			map[string]float64{"training": float64(st.TrainingUs)})
+	}
 	s.netdataCharts(b)
 	return nil
+}
+
+// cpuByProcess charts the CPU time of the agent and of each plugin it runs
+// (with the plugin's finished children), in percent of one core: what the
+// Vitals container costs, and which part of it.
+func (s *Self) cpuByProcess(b *Batch) {
+	u, sy, ok := selfCPU()
+	if !ok {
+		return
+	}
+	ids := []string{"vitals"}
+	vals := map[string]float64{"vitals": (u + sy) / 1e4} // centiseconds: their rate is % of a core
+	if s.Src.Plugins != nil {
+		for _, p := range s.Src.Plugins() {
+			if !p.Running || p.PID <= 0 {
+				continue
+			}
+			ticks, ok := procCPUTicks(p.PID)
+			if !ok {
+				continue
+			}
+			id := sanitize(p.Name)
+			if _, dup := vals[id]; dup {
+				continue
+			}
+			ids = append(ids, id)
+			vals[id] = ticks * 100 / clkTck
+		}
+	}
+	sortStrings(ids[1:])
+	c := s.charts["vitals.cpu"]
+	if c == nil {
+		c = &model.ChartDef{ID: "vitals.cpu", Section: "Vitals Agent", Family: "cpu", Context: "vitals.cpu", Title: "Agent CPU by process (Vitals and its plugins)",
+			Units: "percentage", Type: "stacked", Priority: 99005, UpdateEvery: 5, Plugin: "self", Labels: map[string]string{"_ml": "off"}}
+		s.charts[c.ID] = c
+	}
+	have := map[string]bool{}
+	for _, d := range c.Dims {
+		have[d.ID] = true
+	}
+	all := append([]string(nil), ids...)
+	for _, d := range c.Dims { // keep plugins that stopped, at 0
+		if _, ok := vals[d.ID]; !ok {
+			all = append(all, d.ID)
+		}
+	}
+	if len(all) != len(c.Dims) || func() bool {
+		for _, id := range ids {
+			if !have[id] {
+				return true
+			}
+		}
+		return false
+	}() {
+		sortStrings(all[1:])
+		c.Dims = dims(model.AlgIncremental, 1, 1, all...)
+	}
+	b.Emit(c, vals)
+}
+
+// procCPUTicks returns a process's CPU time, with its children that it
+// waited for, in clock ticks. Plugins are the agent's children: they are in
+// its own /proc, whatever the host's is mounted as.
+func procCPUTicks(pid int) (float64, bool) {
+	st := readString(fmt.Sprintf("/proc/%d/stat", pid))
+	rp := strings.LastIndexByte(st, ')')
+	if rp < 0 {
+		return 0, false
+	}
+	f := strings.Fields(st[rp+1:])
+	if len(f) < 15 {
+		return 0, false
+	}
+	return pf(f[11]) + pf(f[12]) + pf(f[13]) + pf(f[14]), true
 }
 
 // nd defines a chart with a Netdata context (netdata.*) in the agent section.

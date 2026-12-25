@@ -40,7 +40,7 @@ type Config struct {
 // DefaultConfig returns the stock ML configuration.
 func DefaultConfig() Config {
 	return Config{Enabled: true, TrainWindow: 6 * time.Hour, MinTrainWindow: 5 * time.Minute,
-		RetrainEvery: time.Hour, Threshold: 0.99, MaxSamples: 4000, TrainPerSecond: 40}
+		RetrainEvery: 3 * time.Hour, Threshold: 0.99, MaxSamples: 4000, TrainPerSecond: 10}
 }
 
 // Model is a trained k-means model.
@@ -58,6 +58,7 @@ type detector struct {
 	n         int
 	pos       int
 	lastTry   int64
+	nextTry   int64 // no training before (too little history until then)
 	anomalous bool
 }
 
@@ -70,6 +71,7 @@ type Engine struct {
 	dets map[string]*detector
 
 	trainedTotal atomic.Int64
+	trainingUs   atomic.Int64
 }
 
 // New creates an ML engine.
@@ -81,7 +83,7 @@ func New(cfg Config, store *storage.Store) *Engine {
 		cfg.MaxSamples = 4000
 	}
 	if cfg.TrainPerSecond <= 0 {
-		cfg.TrainPerSecond = 40
+		cfg.TrainPerSecond = 10
 	}
 	if cfg.TrainWindow <= 0 {
 		cfg.TrainWindow = 6 * time.Hour
@@ -90,7 +92,7 @@ func New(cfg Config, store *storage.Store) *Engine {
 		cfg.MinTrainWindow = 5 * time.Minute
 	}
 	if cfg.RetrainEvery <= 0 {
-		cfg.RetrainEvery = time.Hour
+		cfg.RetrainEvery = 3 * time.Hour
 	}
 	return &Engine{cfg: cfg, store: store, dets: map[string]*detector{}}
 }
@@ -162,13 +164,48 @@ func featureAt(x []float64, i int) ([featDim]float64, bool) {
 	return f, true
 }
 
-func dist(a, b *[featDim]float64) float64 {
+// smoothedDiffs returns, for each index k of x, the mean of the last
+// smoothN differences ending at k (NaN where one is missing): the values
+// featureAt computes, once for the whole series.
+func smoothedDiffs(x []float64) []float64 {
+	sm := make([]float64, len(x))
+	for k := range sm {
+		if k < smoothN {
+			sm[k] = math.NaN()
+			continue
+		}
+		var s float64
+		for j := 0; j < smoothN; j++ {
+			s += x[k-j] - x[k-j-1] // NaN in, NaN out
+		}
+		sm[k] = s / smoothN
+	}
+	return sm
+}
+
+// featureFrom is featureAt from smoothedDiffs.
+func featureFrom(sm []float64, i int) ([featDim]float64, bool) {
+	var f [featDim]float64
+	for l := 0; l <= lagN; l++ {
+		v := sm[i-l]
+		if math.IsNaN(v) {
+			return f, false
+		}
+		f[l] = v
+	}
+	return f, true
+}
+
+func dist(a, b *[featDim]float64) float64 { return math.Sqrt(dist2(a, b)) }
+
+// dist2 is the squared distance, enough to compare distances.
+func dist2(a, b *[featDim]float64) float64 {
 	var s float64
 	for i := 0; i < featDim; i++ {
 		d := a[i] - b[i]
 		s += d * d
 	}
-	return math.Sqrt(s)
+	return s
 }
 
 func (m *Model) nearest(f *[featDim]float64) float64 {
@@ -195,28 +232,32 @@ func (m *Model) score(f [featDim]float64) float64 {
 
 // Train fits a model to the raw series x (NaN = gap).
 func Train(x []float64, maxSamples int, rnd *rand.Rand) *Model {
-	var feats [][featDim]float64
+	// a uniform sample of the feature vectors (reservoir sampling), so the
+	// vectors of the whole window are not all kept in memory
+	sample := make([][featDim]float64, 0, min(maxSamples, max(len(x)-window+1, 0)))
+	sm := smoothedDiffs(x)
+	seen := 0
 	for i := window - 1; i < len(x); i++ {
-		if f, ok := featureAt(x, i); ok {
-			feats = append(feats, f)
+		f, ok := featureFrom(sm, i)
+		if !ok {
+			continue
+		}
+		seen++
+		if len(sample) < maxSamples {
+			sample = append(sample, f)
+		} else if j := rnd.Intn(seen); j < maxSamples {
+			sample[j] = f
 		}
 	}
-	if len(feats) < 30 {
+	if seen < 30 {
 		return nil
-	}
-	sample := feats
-	if len(feats) > maxSamples {
-		sample = make([][featDim]float64, maxSamples)
-		for i := range sample {
-			sample[i] = feats[rnd.Intn(len(feats))]
-		}
 	}
 	m := &Model{}
 	// init: one random point, then the farthest point from it (k-means++ for k=2)
 	m.C[0] = sample[rnd.Intn(len(sample))]
 	far, fd := 0, -1.0
 	for i := range sample {
-		if d := dist(&sample[i], &m.C[0]); d > fd {
+		if d := dist2(&sample[i], &m.C[0]); d > fd {
 			far, fd = i, d
 		}
 	}
@@ -226,7 +267,7 @@ func Train(x []float64, maxSamples int, rnd *rand.Rand) *Model {
 		changed := false
 		for i := range sample {
 			c := 0
-			if dist(&sample[i], &m.C[1]) < dist(&sample[i], &m.C[0]) {
+			if dist2(&sample[i], &m.C[1]) < dist2(&sample[i], &m.C[0]) {
 				c = 1
 			}
 			if c != assign[i] || it == 0 {
@@ -255,9 +296,14 @@ func Train(x []float64, maxSamples int, rnd *rand.Rand) *Model {
 			break
 		}
 	}
+	// the range of distances to the nearest centroid, squared until the end
 	m.Min, m.Max = math.Inf(1), math.Inf(-1)
-	for i := range feats {
-		d := m.nearest(&feats[i])
+	for i := window - 1; i < len(x); i++ {
+		f, ok := featureFrom(sm, i)
+		if !ok {
+			continue
+		}
+		d := min(dist2(&f, &m.C[0]), dist2(&f, &m.C[1]))
 		if d < m.Min {
 			m.Min = d
 		}
@@ -265,6 +311,7 @@ func Train(x []float64, maxSamples int, rnd *rand.Rand) *Model {
 			m.Max = d
 		}
 	}
+	m.Min, m.Max = math.Sqrt(m.Min), math.Sqrt(m.Max)
 	return m
 }
 
@@ -298,16 +345,18 @@ func (e *Engine) Run(stop <-chan struct{}) {
 			}
 		}
 		e.mu.RUnlock()
+		began := time.Now()
 		for _, c := range due {
 			c.d.lastTry = now
-			x, every := e.store.Raw(c.key, now-int64(e.cfg.TrainWindow.Seconds()), now)
+			x, every := e.store.RawSince(c.key, now-int64(e.cfg.TrainWindow.Seconds()), now)
 			valid := 0
 			for _, v := range x {
 				if !math.IsNaN(v) {
 					valid++
 				}
 			}
-			if int64(valid)*every < int64(e.cfg.MinTrainWindow.Seconds()) {
+			if have, need := int64(valid)*every, int64(e.cfg.MinTrainWindow.Seconds()); have < need {
+				c.d.nextTry = now + need - have // when it can have enough
 				continue
 			}
 			if m := Train(x, e.cfg.MaxSamples, rnd); m != nil {
@@ -317,24 +366,26 @@ func (e *Engine) Run(stop <-chan struct{}) {
 				e.trainedTotal.Add(1)
 			}
 		}
+		if len(due) > 0 {
+			e.trainingUs.Add(time.Since(began).Microseconds())
+		}
 	}
 }
 
 func (e *Engine) needsTraining(d *detector, now int64) bool {
 	m := d.model.Load()
-	if now-d.lastTry < 60 {
+	if now-d.lastTry < 60 || now < d.nextTry {
 		return false
 	}
 	if m == nil {
 		// Try right away: after a restart the history is already on disk. Run()
-		// skips series with less than MinTrainWindow of data and lastTry
-		// throttles retries to once a minute.
+		// skips series with less than MinTrainWindow of data, and waits until
+		// they can have it.
 		return true
 	}
-	interval := int64(e.cfg.RetrainEvery.Seconds())
-	if m.Span < 3600 {
-		interval = 300 // retrain frequently while the history is short
-	}
+	// While the history is short, retrain once it has doubled: after 5, 10,
+	// 20, 40 minutes... up to RetrainEvery.
+	interval := min(max(m.Span, 300), int64(e.cfg.RetrainEvery.Seconds()))
 	return now-m.Trained >= interval
 }
 
@@ -355,6 +406,7 @@ type Stats struct {
 	Trained      int   `json:"trained"`
 	Anomalous    int   `json:"anomalous"`
 	TrainingRuns int64 `json:"training_runs"`
+	TrainingUs   int64 `json:"training_us"` // time spent training since start
 }
 
 func (e *Engine) Stats() Stats {
@@ -376,5 +428,6 @@ func (e *Engine) Stats() Stats {
 		d.mu.Unlock()
 	}
 	s.TrainingRuns = e.trainedTotal.Load()
+	s.TrainingUs = e.trainingUs.Load()
 	return s
 }

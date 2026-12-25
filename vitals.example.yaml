@@ -58,10 +58,10 @@ ml:
   enabled: true
   train_window: 6h            # history each model learns from
   min_train_window: 5m        # minimum history before the first model
-  retrain_every: 1h
+  retrain_every: 3h
   threshold: 0.99             # anomaly score that flags a sample
   max_samples: 4000           # training sample cap per model
-  train_per_second: 40        # models trained per second (CPU budget)
+  train_per_second: 10        # models trained per second at most (CPU budget)
 
 collectors:
   proc: true                  # /proc and /sys: CPU, memory, disks, network, PSI...

@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"sync"
 )
 
 const (
@@ -229,14 +230,37 @@ func encodePayload(p *page) []byte {
 		}
 	}
 	var out bytes.Buffer
-	w, _ := flate.NewWriter(&out, flate.BestSpeed)
+	w := flateWriters.Get().(*flate.Writer)
+	w.Reset(&out)
 	w.Write(raw.Bytes())
 	w.Close()
+	flateWriters.Put(w)
 	return out.Bytes()
 }
 
+// A flate writer holds about a megabyte of state and a reader tens of
+// kilobytes: making one per page was a large part of what the agent
+// allocated, so they are reused.
+var (
+	flateWriters = sync.Pool{New: func() any { w, _ := flate.NewWriter(nil, flate.BestSpeed); return w }}
+	flateReaders sync.Pool
+)
+
+func inflate(payload []byte) ([]byte, error) {
+	src := bytes.NewReader(payload)
+	r, _ := flateReaders.Get().(io.ReadCloser)
+	if r == nil {
+		r = flate.NewReader(src)
+	} else {
+		r.(flate.Resetter).Reset(src, nil)
+	}
+	raw, err := io.ReadAll(r)
+	flateReaders.Put(r)
+	return raw, err
+}
+
 func decodePayload(p *page, payload []byte) error {
-	raw, err := io.ReadAll(flate.NewReader(bytes.NewReader(payload)))
+	raw, err := inflate(payload)
 	if err != nil {
 		return err
 	}

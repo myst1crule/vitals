@@ -3,8 +3,9 @@
 package collectors
 
 import (
-	"bufio"
+	"bytes"
 	"context"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -191,27 +192,107 @@ var SysRoot = "/sys"
 func procPath(p ...string) string { return filepath.Join(append([]string{ProcRoot}, p...)...) }
 func sysPath(p ...string) string  { return filepath.Join(append([]string{SysRoot}, p...)...) }
 
-func readLines(path string) ([]string, error) {
-	f, err := os.Open(path)
+// readBufs holds the buffers that /proc and /sys files are read into: the
+// collectors read hundreds of files a second, and a buffer per read was most
+// of what the agent allocated.
+var readBufs = sync.Pool{New: func() any { b := make([]byte, 0, 16<<10); return &b }}
+
+// maxReadFile bounds the files read whole (the largest /proc files read are
+// a few hundred KiB, such as slabinfo or net/tcp on a busy host).
+const maxReadFile = 4 << 20
+
+// readFileBuf reads a whole file into a pooled buffer. Give the buffer back
+// with putReadBuf once its bytes are no longer used.
+func readFileBuf(path string) (*[]byte, error) {
+	f, err := openRaw(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	var out []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		out = append(out, sc.Text())
+	defer f.close()
+	bp := readBufs.Get().(*[]byte)
+	b := (*bp)[:0]
+	for len(b) < maxReadFile {
+		if len(b) == cap(b) {
+			b = append(b, 0)[:len(b)] // grow
+		}
+		n, err := f.read(b[len(b):cap(b)])
+		if n > 0 {
+			b = b[:len(b)+n]
+		}
+		if err == io.EOF || err == nil && n == 0 {
+			break
+		}
+		if err != nil {
+			*bp = b[:0]
+			putReadBuf(bp)
+			return nil, err
+		}
 	}
-	return out, sc.Err()
+	*bp = b
+	return bp, nil
+}
+
+func putReadBuf(bp *[]byte) {
+	if cap(*bp) <= 1<<20 {
+		*bp = (*bp)[:0]
+		readBufs.Put(bp)
+	}
+}
+
+// eachLine calls fn with every line of a file (without its line ending)
+// until fn returns false. The line's bytes are only valid during the call.
+func eachLine(path string, fn func(line []byte) bool) error {
+	bp, err := readFileBuf(path)
+	if err != nil {
+		return err
+	}
+	defer putReadBuf(bp)
+	b := *bp
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		var l []byte
+		if i < 0 {
+			l, b = b, nil
+		} else {
+			l, b = b[:i], b[i+1:]
+		}
+		if n := len(l); n > 0 && l[n-1] == '\r' {
+			l = l[:n-1]
+		}
+		if !fn(l) {
+			break
+		}
+	}
+	return nil
+}
+
+func readLines(path string) ([]string, error) {
+	bp, err := readFileBuf(path)
+	if err != nil {
+		return nil, err
+	}
+	s := string(*bp) // one copy; the lines share it
+	putReadBuf(bp)
+	if s == "" {
+		return nil, nil
+	}
+	out := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if strings.IndexByte(s, '\r') >= 0 {
+		for i, l := range out {
+			out[i] = strings.TrimSuffix(l, "\r")
+		}
+	}
+	return out, nil
 }
 
 func readString(path string) string {
-	b, err := os.ReadFile(path)
+	bp, err := readFileBuf(path) // without os.ReadFile's stat of each file
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(b))
+	s := string(bytes.TrimSpace(*bp))
+	putReadBuf(bp)
+	return s
 }
 
 func readInt(path string) (int64, bool) {

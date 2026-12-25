@@ -19,6 +19,7 @@ type Proc struct {
 	cores    int
 	k        *kstate
 	rc6      map[string]rc6Sample // Intel GPU sleep time, by card and GT
+	nics     map[string]*nic      // network interfaces' sysfs attributes
 }
 
 func NewProc() *Proc {
@@ -537,7 +538,8 @@ func (p *Proc) netdev(b *Batch) {
 		rb, rp, rerr, rdrop, rfifo, rframe, rcomp, rmc := pf(f[0]), pf(f[1]), pf(f[2]), pf(f[3]), pf(f[4]), pf(f[5]), pf(f[6]), pf(f[7])
 		tb, tp, terr, tdrop, tfifo, tcoll, tcarrier, tcomp := pf(f[8]), pf(f[9]), pf(f[10]), pf(f[11]), pf(f[12]), pf(f[13]), pf(f[14]), pf(f[15])
 		sid := sanitize(iface)
-		virtual := !exists(sysPath("class/net", iface, "device"))
+		nic := p.nicInfo(iface, b.T)
+		virtual := nic.virtual
 		labels := map[string]string{"device": iface, "interface_type": map[bool]string{true: "virtual", false: "real"}[virtual]}
 		prio := 5100
 		if virtual {
@@ -557,10 +559,8 @@ func (p *Proc) netdev(b *Batch) {
 		}
 		netc := b.Emit(mk("net", "net.net", "Bandwidth", "kilobits/s", "area", 0, rs([]string{"received", "sent"}, 8, 1000)), map[string]float64{"received": rb, "sent": tb})
 		speed := 0.0 // kilobits/s, 0 when unknown (Netdata's nic_speed_max)
-		if !virtual {
-			if sp, ok := readInt(sysPath("class/net", iface, "speed")); ok && sp > 0 {
-				speed = float64(sp) * 1000
-			}
+		if !virtual && nic.speed > 0 {
+			speed = float64(nic.speed) * 1000
 		}
 		netc.SetVar("nic_speed_max", speed)
 		b.Emit(mk("net_packets", "net.packets", "Packets", "packets/s", "line", 1, append(rs([]string{"received", "sent"}, 1, 1), model.DimDef{ID: "multicast", Algorithm: model.AlgIncremental})), map[string]float64{"received": rp, "sent": tp, "multicast": rmc})
@@ -572,31 +572,73 @@ func (p *Proc) netdev(b *Batch) {
 		if rcomp > 0 || tcomp > 0 {
 			b.Emit(mk("net_compressed", "net.compressed", "Compressed packets", "packets/s", "line", 8, rs([]string{"received", "sent"}, 1, 1)), map[string]float64{"received": rcomp, "sent": tcomp})
 		}
-		if mtu, ok := readInt(sysPath("class/net", iface, "mtu")); ok {
-			b.Emit(mk("net_mtu", "net.mtu", "Interface MTU", "octets", "line", 9, dims(model.AlgAbsolute, 1, 1, "mtu")), map[string]float64{"mtu": float64(mtu)})
+		if nic.mtuOK {
+			b.Emit(mk("net_mtu", "net.mtu", "Interface MTU", "octets", "line", 9, dims(model.AlgAbsolute, 1, 1, "mtu")), map[string]float64{"mtu": float64(nic.mtu)})
 		}
 		if !virtual {
-			if dup := readString(sysPath("class/net", iface, "duplex")); dup != "" {
+			if dup := nic.duplex; dup != "" {
 				b.Emit(mk("net_duplex", "net.duplex", "Interface duplex state", "state", "line", 10, dims(model.AlgAbsolute, 1, 1, "full", "half", "unknown")),
 					map[string]float64{"full": b2f(dup == "full"), "half": b2f(dup == "half"), "unknown": b2f(dup != "full" && dup != "half")})
 			}
-			if car, ok := readInt(sysPath("class/net", iface, "carrier")); ok {
+			if car, ok := nic.carrier, nic.carrierOK; ok {
 				b.Emit(mk("net_carrier", "net.carrier", "Interface physical link state", "state", "line", 11, dims(model.AlgAbsolute, 1, 1, "up", "down")),
 					map[string]float64{"up": b2f(car == 1), "down": b2f(car != 1)})
 			}
 		}
-		if !virtual {
-			if sp, ok := readInt(sysPath("class/net", iface, "speed")); ok && sp > 0 {
-				b.Emit(mk("net_speed", "net.speed", "Interface speed", "kilobits/s", "line", 4, dims(model.AlgAbsolute, 1, 1, "speed")), map[string]float64{"speed": float64(sp) * 1000})
-			}
+		if !virtual && nic.speed > 0 {
+			b.Emit(mk("net_speed", "net.speed", "Interface speed", "kilobits/s", "line", 4, dims(model.AlgAbsolute, 1, 1, "speed")), map[string]float64{"speed": float64(nic.speed) * 1000})
 		}
-		state := readString(sysPath("class/net", iface, "operstate"))
+		state := nic.state
 		up := 0.0
 		if state == "up" || state == "unknown" {
 			up = 1
 		}
 		b.Emit(mk("net_operstate", "net.operstate", "Interface operational state", "state", "line", 5, dims(model.AlgAbsolute, 1, 1, "up")), map[string]float64{"up": up})
 	}
+}
+
+// nic is what sysfs says about a network interface. It is read again every
+// nicEvery seconds: reading it each second for every interface (each
+// container adds one) was most of the network collector's work.
+type nic struct {
+	at                  int64
+	virtual             bool
+	speed, mtu, carrier int64
+	mtuOK, carrierOK    bool
+	duplex, state       string
+}
+
+const nicEvery = 5
+
+func (p *Proc) nicInfo(iface string, now int64) *nic {
+	if p.nics == nil {
+		p.nics = map[string]*nic{}
+	}
+	n := p.nics[iface]
+	if n != nil && now-n.at < nicEvery && now >= n.at {
+		return n
+	}
+	if n == nil {
+		if len(p.nics) > 4096 { // interfaces come and go with containers
+			clear(p.nics)
+		}
+		n = &nic{}
+		p.nics[iface] = n
+	}
+	dir := sysPath("class/net", iface)
+	n.at = now
+	n.virtual = !exists(filepath.Join(dir, "device"))
+	n.mtu, n.mtuOK = readInt(filepath.Join(dir, "mtu"))
+	n.state = readString(filepath.Join(dir, "operstate"))
+	n.speed, n.duplex, n.carrier, n.carrierOK = 0, "", 0, false
+	if !n.virtual {
+		if sp, ok := readInt(filepath.Join(dir, "speed")); ok && sp > 0 {
+			n.speed = sp
+		}
+		n.duplex = readString(filepath.Join(dir, "duplex"))
+		n.carrier, n.carrierOK = readInt(filepath.Join(dir, "carrier"))
+	}
+	return n
 }
 
 // parseSNMPTable parses /proc/net/{snmp,netstat} style header/value line pairs.

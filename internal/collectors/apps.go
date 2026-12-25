@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"bytes"
 	"os"
 	"path"
 	"sort"
@@ -77,27 +78,140 @@ type procPrev struct {
 	rbytes  float64
 	wbytes  float64
 	fdLimit float64  // soft RLIMIT_NOFILE, read once per process
+	fds     float64  // open file descriptors, counted every fdEvery seconds
+	fdsAt   int64    // when fds and the status below were read
+	uid     int      // from /proc/<pid>/status, read every fdEvery seconds
+	swap    float64  // too: both change rarely or slowly
 	drmFDs  []string // its file descriptors open on /dev/dri
 	drmNext int64    // when to look through its file descriptors again
 }
 
-// countFDs returns how many file descriptors pid has open, or -1 if they
-// cannot be read (another user's process when not running as root).
-func countFDs(pid string) float64 {
-	f, err := os.Open(procPath(pid, "fd"))
+// fdEvery is how often (seconds) each process's open files are counted and
+// its status read: they change slowly, and reading them each second was
+// most of the collector's work.
+const fdEvery = 5
+
+// readStatus returns a process's uid (-1 when unknown) and swap use (bytes)
+// from /proc/<pid>/status.
+func (a *Apps) readStatus(pid string) (uid int, swap float64) {
+	uid = -1
+	eachLine(procPath(pid, "status"), func(l []byte) bool {
+		if bytes.HasPrefix(l, []byte("Uid:")) {
+			if v, ok := parseUint(field1(l[4:])); ok {
+				uid = int(v)
+			}
+		} else if bytes.HasPrefix(l, []byte("VmSwap:")) {
+			v, _ := parseUint(field1(l[7:]))
+			swap = float64(v) * 1024
+			return false // the last line needed
+		}
+		return true
+	})
+	return uid, swap
+}
+
+// procStat is what the apps collector uses of /proc/<pid>/stat.
+type procStat struct {
+	name, state         string
+	ppid                int
+	ticks, threads, rss float64
+	start               uint64
+}
+
+// readStat parses /proc/<pid>/stat without allocating, except for a
+// process name not seen before.
+func (a *Apps) readStat(pid string) (procStat, bool) {
+	var st procStat
+	bp, err := readFileBuf(procPath(pid, "stat"))
 	if err != nil {
-		return -1
+		return st, false
 	}
-	defer f.Close()
+	defer putReadBuf(bp)
+	b := *bp
+	lp, rp := bytes.IndexByte(b, '('), bytes.LastIndexByte(b, ')')
+	if lp < 0 || rp < lp {
+		return st, false
+	}
+	nb := b[lp+1 : rp]
+	if n, ok := a.names[string(nb)]; ok {
+		st.name = n
+	} else {
+		if len(a.names) > 20000 {
+			clear(a.names)
+			clear(a.groupCache)
+		}
+		st.name = string(nb)
+		a.names[st.name] = st.name
+	}
+	var f [22][]byte
+	rest := bytes.TrimRight(b[rp+1:], "\n")
 	n := 0
-	for {
-		names, err := f.Readdirnames(256)
-		n += len(names)
-		if err != nil {
+	for n < len(f) {
+		for len(rest) > 0 && rest[0] == ' ' {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
 			break
 		}
+		j := bytes.IndexByte(rest, ' ')
+		if j < 0 {
+			j = len(rest)
+		}
+		f[n], rest = rest[:j], rest[j:]
+		n++
 	}
-	return float64(n)
+	if n < 22 {
+		return st, false
+	}
+	ppid, _ := parseUint(f[1])
+	ut, _ := parseUint(f[11])
+	stt, _ := parseUint(f[12])
+	th, _ := parseUint(f[17])
+	st.start, _ = parseUint(f[19])
+	rss, _ := parseUint(f[21])
+	st.ppid, st.ticks, st.threads, st.rss = int(ppid), float64(ut+stt), float64(th), float64(rss)
+	if len(f[0]) == 1 {
+		st.state = oneChar[f[0][0]]
+	} else {
+		st.state = string(f[0])
+	}
+	return st, true
+}
+
+// oneChar holds the one-letter strings, for process states.
+var oneChar = func() (t [256]string) {
+	for i := range t {
+		t[i] = string(rune(i))
+	}
+	return
+}()
+
+// field1 returns the first whitespace-separated field of b.
+func field1(b []byte) []byte {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	j := i
+	for j < len(b) && b[j] != ' ' && b[j] != '\t' {
+		j++
+	}
+	return b[i:j]
+}
+
+// parseUint parses a decimal number without allocating.
+func parseUint(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return v, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
 }
 
 // fdSoftLimit reads the "Max open files" soft limit from /proc/<pid>/limits.
@@ -126,6 +240,10 @@ type Apps struct {
 	bootTime float64
 	drm      *drmTracker
 	gpuCtrs  map[string]bool // containers seen using a GPU
+	// process names and the app group of each, so the names are not
+	// allocated and matched against every pattern each second
+	names      map[string]string
+	groupCache map[string]string
 
 	mu   sync.RWMutex
 	snap []ProcInfo
@@ -148,7 +266,7 @@ func NewApps(groups []AppGroup) *Apps {
 		groups = DefaultAppGroups
 	}
 	a := &Apps{groups: groups, prev: map[int]procPrev{}, charts: map[string]*model.ChartDef{}, seen: map[string]map[string]bool{}, pageSize: float64(os.Getpagesize()),
-		drm: newDRMTracker(), gpuCtrs: map[string]bool{}}
+		drm: newDRMTracker(), gpuCtrs: map[string]bool{}, names: map[string]string{}, groupCache: map[string]string{}}
 	appsInstance = a
 	return a
 }
@@ -187,14 +305,21 @@ func (a *Apps) groupOf(name string, ppid, pid int) string {
 	if ppid == 2 || pid == 2 {
 		return "kernel"
 	}
-	for _, g := range a.groups {
-		for _, p := range g.Patterns {
+	if g, ok := a.groupCache[name]; ok {
+		return g
+	}
+	g := "other"
+match:
+	for _, ag := range a.groups {
+		for _, p := range ag.Patterns {
 			if ok, _ := path.Match(p, name); ok {
-				return g.Name
+				g = ag.Name
+				break match
 			}
 		}
 	}
-	return "other"
+	a.groupCache[name] = g
+	return g
 }
 
 type agg struct {
@@ -226,61 +351,54 @@ func (a *Apps) Collect(b *Batch) error {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile(procPath(e.Name(), "stat"))
-		if err != nil {
+		st, ok := a.readStat(e.Name())
+		if !ok {
 			continue
 		}
-		s := string(raw)
-		lp, rp := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
-		if lp < 0 || rp < lp {
-			continue
+		name, ppid, ticks, threads, start, rss := st.name, st.ppid, st.ticks, st.threads, st.start, st.rss*a.pageSize
+		prev, seen := a.prev[pid]
+		seen = seen && prev.start == start
+		cur := procPrev{start: start, ticks: ticks}
+		if seen {
+			cur.drmFDs, cur.drmNext = prev.drmFDs, prev.drmNext
+			cur.fds, cur.fdsAt, cur.uid, cur.swap = prev.fds, prev.fdsAt, prev.uid, prev.swap
+		} else {
+			cur.fdsAt = b.T - fdEvery - 1 // read now
 		}
-		name := s[lp+1 : rp]
-		f := strings.Fields(s[rp+1:])
-		if len(f) < 22 {
-			continue
-		}
-		ppid, _ := strconv.Atoi(f[1])
-		ticks := pf(f[11]) + pf(f[12])
-		threads := pf(f[17])
-		start, _ := strconv.ParseUint(f[19], 10, 64)
-		rss := pf(f[21]) * a.pageSize
-		uid, swap := -1, 0.0
-		for _, l := range mustLines(procPath(e.Name(), "status")) {
-			if strings.HasPrefix(l, "Uid:") {
-				if ff := strings.Fields(l); len(ff) > 1 {
-					uid, _ = strconv.Atoi(ff[1])
-				}
-			} else if strings.HasPrefix(l, "VmSwap:") {
-				if ff := strings.Fields(l); len(ff) > 1 {
-					swap = pf(ff[1]) * 1024
-				}
+		if b.T-cur.fdsAt >= fdEvery || b.T < cur.fdsAt {
+			cur.uid, cur.swap = a.readStatus(e.Name())
+			cur.fds = countFDs(e.Name())
+			cur.fdsAt = b.T - int64(pid%fdEvery) // spread the processes over the interval
+			if cur.fdsAt > b.T || b.T-cur.fdsAt >= fdEvery {
+				cur.fdsAt = b.T
 			}
 		}
+		uid, swap, fds := cur.uid, cur.swap, cur.fds
 		var rb, wb float64
 		ioOK := false
-		for _, l := range mustLines(procPath(e.Name(), "io")) {
+		eachLine(procPath(e.Name(), "io"), func(l []byte) bool {
 			ioOK = true
-			if strings.HasPrefix(l, "read_bytes:") {
-				rb = pf(strings.TrimSpace(l[11:]))
-			} else if strings.HasPrefix(l, "write_bytes:") {
-				wb = pf(strings.TrimSpace(l[12:]))
+			if bytes.HasPrefix(l, []byte("read_bytes:")) {
+				v, _ := parseUint(field1(l[11:]))
+				rb = float64(v)
+			} else if bytes.HasPrefix(l, []byte("write_bytes:")) {
+				v, _ := parseUint(field1(l[12:]))
+				wb = float64(v)
+				return false
 			}
-		}
-		cur := procPrev{start: start, ticks: ticks, rbytes: rb, wbytes: wb}
-		if p, ok := a.prev[pid]; ok && p.start == start && p.fdLimit > 0 {
-			cur.fdLimit = p.fdLimit
+			return true
+		})
+		cur.rbytes, cur.wbytes = rb, wb
+		if seen && prev.fdLimit > 0 {
+			cur.fdLimit = prev.fdLimit
 		} else {
 			cur.fdLimit = fdSoftLimit(e.Name())
 		}
-		if p, ok := a.prev[pid]; ok && p.start == start {
-			cur.drmFDs, cur.drmNext = p.drmFDs, p.drmNext
-		}
 		gu := a.drm.process(pid, &cur, b.T, uptime-float64(start)/clkTck < 10)
 		next[pid] = cur
-		fds := countFDs(e.Name())
 		var dCPU, dR, dW float64
-		if p, ok := a.prev[pid]; ok && p.start == start && dt > 0 {
+		if seen && dt > 0 {
+			p := prev
 			dCPU = (ticks - p.ticks) / clkTck / dt * 100
 			if ioOK {
 				dR = (rb - p.rbytes) / 1024 / dt
@@ -331,7 +449,7 @@ func (a *Apps) Collect(b *Batch) error {
 				}
 			}
 		}
-		pi := ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: f[0], CPU: dCPU,
+		pi := ProcInfo{PID: pid, PPID: ppid, Name: name, User: user, Group: grp, State: st.state, CPU: dCPU,
 			RSS: rss / (1 << 20), Swap: swap / (1 << 20), Threads: int(threads), ReadKBs: dR, WriteKBs: dW,
 			Started: int64(a.bootTime + float64(start)/clkTck), Uptime: uptime - float64(start)/clkTck}
 		if gu.clients > 0 {

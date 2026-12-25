@@ -320,7 +320,7 @@ func run(cfg *config.Config, cfgPath string) {
 			var out []collectors.PluginState
 			for _, p := range plugins.Status() {
 				if p.Enabled {
-					out = append(out, collectors.PluginState{Name: p.Name, Running: p.State == "running"})
+					out = append(out, collectors.PluginState{Name: p.Name, Running: p.State == "running", PID: p.PID})
 				}
 			}
 			return out

@@ -209,7 +209,20 @@ func newLineReader(r io.Reader, max int) *lineReader {
 
 // next returns the next line without its newline. Lines longer than max are truncated.
 func (l *lineReader) next() (string, error) {
-	var b []byte
+	chunk, err := l.br.ReadSlice('\n')
+	if err == nil { // the usual case: the whole line is in the buffer
+		return strings.TrimRight(string(chunk), "\r\n"), nil
+	}
+	b := append([]byte(nil), chunk...)
+	if len(b) > l.max {
+		b = b[:0]
+	}
+	if err != bufio.ErrBufferFull {
+		if len(b) == 0 {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
 	for {
 		chunk, err := l.br.ReadSlice('\n')
 		if len(b)+len(chunk) <= l.max {

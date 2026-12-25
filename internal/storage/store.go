@@ -555,15 +555,66 @@ func (s *Store) Query(key string, ti int, g Grid, group string) Result {
 // Raw returns tier-0 values (NaN for gaps) for (after, before] at the series' own resolution.
 func (s *Store) Raw(key string, after, before int64) ([]float64, int64) {
 	_, _, every := s.Bounds(key, 0)
+	return s.raw(key, after, before, every)
+}
+
+// RawSince is Raw from the series' first stored value: the values of a
+// series younger than the window, without the gap before it.
+func (s *Store) RawSince(key string, after, before int64) ([]float64, int64) {
+	first, last, every := s.Bounds(key, 0)
+	if first == 0 {
+		return nil, every
+	}
+	if every <= 0 {
+		every = 1
+	}
+	if a := first - every; a > after {
+		after = a
+	}
+	if last < before {
+		before = last
+	}
+	return s.raw(key, after, before, every)
+}
+
+// raw reads tier 0 into one slice: the averages of the values in each step
+// (one value per step, unless the collection interval changed).
+func (s *Store) raw(key string, after, before, every int64) ([]float64, int64) {
 	if every <= 0 {
 		every = 1
 	}
 	g := Grid{First: floorTo(after, every) + every, Step: every}
-	g.N = int((floorTo(before, every)-g.First)/every) + 1
-	if g.N <= 0 {
+	n := int((floorTo(before, every)-g.First)/every) + 1
+	if n <= 0 {
 		return nil, every
 	}
-	return s.Query(key, 0, g, "average").Values, every
+	vals := make([]float64, n)
+	var cnt map[int]float64 // the steps with more than one value, rare
+	for i := range vals {
+		vals[i] = math.NaN()
+	}
+	base := g.First - every
+	s.scan(key, 0, base, g.End(n-1), func(t int64, pt Point) {
+		i := int((t - base - 1) / every)
+		if i < 0 || i >= n || pt.Count == 0 {
+			return
+		}
+		v := float64(pt.Sum) / float64(pt.Count)
+		if math.IsNaN(vals[i]) {
+			vals[i] = v
+			return
+		}
+		if cnt == nil {
+			cnt = map[int]float64{}
+		}
+		c := cnt[i]
+		if c == 0 {
+			c = 1
+		}
+		vals[i] = (vals[i]*c + v) / (c + 1)
+		cnt[i] = c + 1
+	})
+	return vals, every
 }
 
 // Keys returns all keys with the given prefix known to tier 0 or in memory.
